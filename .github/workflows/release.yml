@@ -1,0 +1,102 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version, for example 2.4.0
+        required: true
+        type: string
+      dry_run:
+        description: Build binaries without creating a GitHub release
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Version must use MAJOR.MINOR.PATCH, for example 2.4.0" >&2
+            exit 1
+          fi
+          PACKAGE_VERSION=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          if [[ "$VERSION" != "$PACKAGE_VERSION" ]]; then
+            echo "Version must match Cargo.toml ($PACKAGE_VERSION)" >&2
+            exit 1
+          fi
+          if [[ "${{ inputs.dry_run }}" != "true" ]] && git ls-remote --tags origin "refs/tags/v$VERSION" | grep -q .; then
+            echo "Release tag v$VERSION already exists" >&2
+            exit 1
+          fi
+
+  build:
+    needs: validate
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            platform: linux
+            architecture: x64
+            extension: ""
+          - runner: ubuntu-24.04-arm
+            platform: linux
+            architecture: arm64
+            extension: ""
+          - runner: windows-latest
+            platform: windows
+            architecture: x64
+            extension: .exe
+          - runner: windows-11-arm
+            platform: windows
+            architecture: arm64
+            extension: .exe
+          - runner: macos-15-intel
+            platform: macos
+            architecture: x64
+            extension: ""
+          - runner: macos-15
+            platform: macos
+            architecture: arm64
+            extension: ""
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --locked --release
+      - name: Stage binary
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/release/mem_012${{ matrix.extension }}" "dist/mem012-${{ matrix.platform }}-${{ matrix.architecture }}${{ matrix.extension }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mem012-${{ matrix.platform }}-${{ matrix.architecture }}-${{ inputs.version }}
+          path: dist/*
+
+  publish:
+    needs: build
+    if: ${{ !inputs.dry_run }}
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ inputs.version }}
+          name: mem012 v${{ inputs.version }}
+          target_commitish: ${{ github.sha }}
+          files: release/*/*
+          fail_on_unmatched_files: true
