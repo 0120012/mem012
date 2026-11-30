@@ -81,10 +81,10 @@ jobs:
       - name: Package binary on Windows
         if: runner.os == 'Windows'
         shell: pwsh
-        run: Compress-Archive -Path "dist/mem012-${{ matrix.platform }}-${{ matrix.architecture }}${{ matrix.extension }}" -DestinationPath "dist/mem012-${{ matrix.platform }}-${{ matrix.architecture }}.zip"
+        run: Compress-Archive -Path "dist/mem012-${{ matrix.platform }}-${{ matrix.architecture }}${{ matrix.extension }}" -DestinationPath "dist/mem012-v${{ inputs.version }}-${{ matrix.platform }}-${{ matrix.architecture }}.zip"
       - name: Package binary on Linux and macOS
         if: runner.os != 'Windows'
-        run: zip -j "dist/mem012-${{ matrix.platform }}-${{ matrix.architecture }}.zip" "dist/mem012-${{ matrix.platform }}-${{ matrix.architecture }}${{ matrix.extension }}"
+        run: zip -j "dist/mem012-v${{ inputs.version }}-${{ matrix.platform }}-${{ matrix.architecture }}.zip" "dist/mem012-${{ matrix.platform }}-${{ matrix.architecture }}${{ matrix.extension }}"
       - uses: actions/upload-artifact@v6
         with:
           name: mem012-${{ matrix.platform }}-${{ matrix.architecture }}-${{ inputs.version }}
