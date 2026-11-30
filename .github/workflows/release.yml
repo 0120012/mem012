@@ -87,7 +87,7 @@ jobs:
         run: zip -j "dist/mem012-v${{ inputs.version }}-${{ matrix.platform }}-${{ matrix.architecture }}.zip" "dist/mem012-${{ matrix.platform }}-${{ matrix.architecture }}${{ matrix.extension }}"
       - uses: actions/upload-artifact@v6
         with:
-          name: mem012-${{ matrix.platform }}-${{ matrix.architecture }}-${{ inputs.version }}
+          name: mem012-v${{ inputs.version }}-${{ matrix.platform }}-${{ matrix.architecture }}
           path: dist/*.zip
 
   publish:
