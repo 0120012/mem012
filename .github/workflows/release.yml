@@ -20,7 +20,7 @@ jobs:
   validate:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
       - name: Validate version
         env:
           VERSION: ${{ inputs.version }}
@@ -70,7 +70,7 @@ jobs:
             extension: ""
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --locked --release
       - name: Stage binary
@@ -78,7 +78,7 @@ jobs:
         run: |
           mkdir -p dist
           cp "target/release/mem_012${{ matrix.extension }}" "dist/mem012-${{ matrix.platform }}-${{ matrix.architecture }}${{ matrix.extension }}"
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v6
         with:
           name: mem012-${{ matrix.platform }}-${{ matrix.architecture }}-${{ inputs.version }}
           path: dist/*
@@ -90,7 +90,7 @@ jobs:
       contents: write
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v7
         with:
           path: release
       - uses: softprops/action-gh-release@v3
