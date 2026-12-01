@@ -1,3 +1,0 @@
--r requirements.txt
-tokenizers>=0.20,<1
-psycopg[binary]>=3.1,<4
