@@ -8,7 +8,7 @@ import { Label } from "@/components/ui/label"
 import { RelationInventoryDialog } from "@/components/RelationInventoryDialog"
 import { cn } from "@/lib/utils"
 import {
-  ReactFlow, Background, Controls, useNodesState, useEdgesState,
+  ReactFlow, Background, Controls, useNodes, useEdges, useViewport, useNodesState, useEdgesState,
   type Node, type Edge, Position, Handle, type NodeProps, type Connection, ConnectionMode,
   BaseEdge, EdgeLabelRenderer, type EdgeProps, MarkerType,
 } from "@xyflow/react"
@@ -20,6 +20,18 @@ const oppositeSide = {
   [Position.Bottom]: Position.Top,
   [Position.Left]: Position.Right,
   [Position.Right]: Position.Left,
+}
+
+const categoryPalette: Record<string, { bubble: string; hull: string; handle: string }> = {
+  project: { bubble: "bg-blue-400 shadow-blue-400/40", hull: "border-blue-200/25 bg-blue-300/[0.045]", handle: "!bg-blue-200/70" },
+  ops: { bubble: "bg-orange-400 shadow-orange-400/40", hull: "border-orange-200/25 bg-orange-300/[0.045]", handle: "!bg-orange-200/70" },
+  vw: { bubble: "bg-amber-400 shadow-amber-400/40", hull: "border-amber-200/25 bg-amber-300/[0.045]", handle: "!bg-amber-200/70" },
+  core: { bubble: "bg-pink-400 shadow-pink-400/40", hull: "border-pink-200/25 bg-pink-300/[0.045]", handle: "!bg-pink-200/70" },
+  book: { bubble: "bg-emerald-400 shadow-emerald-400/40", hull: "border-emerald-200/25 bg-emerald-300/[0.045]", handle: "!bg-emerald-200/70" },
+  game: { bubble: "bg-teal-400 shadow-teal-400/40", hull: "border-teal-200/25 bg-teal-300/[0.045]", handle: "!bg-teal-200/70" },
+  news: { bubble: "bg-orange-300 shadow-orange-300/40", hull: "border-orange-100/25 bg-orange-200/[0.045]", handle: "!bg-orange-100/70" },
+  github: { bubble: "bg-violet-400 shadow-violet-400/40", hull: "border-violet-200/25 bg-violet-300/[0.045]", handle: "!bg-violet-200/70" },
+  init: { bubble: "bg-slate-300 shadow-slate-300/30", hull: "border-slate-200/25 bg-slate-200/[0.045]", handle: "!bg-slate-200/70" },
 }
 
 // What：以记忆为中心布置一跳邻居，并为同一对节点的多条边分配偏移。
@@ -66,28 +78,30 @@ function radialLayout(centerUuid: string, centerTitle: string, centerCategory: s
 // What：按连通组排列有关系的记忆，将孤立记忆放在独立网格。
 // Why：固定卡片间距并省略总览线标签，避免大图遮住标题和关系方向。
 function overviewLayout(memories: NeighborMemory[], relations: GraphOverviewRelation[]): { nodes: Node[]; edges: Edge[] } {
-  const adjacent = new Map(memories.map((memory) => [memory.memory_uuid, new Set<string>()]))
-  for (const { from_memory_uuid: source, to_memory_uuid: target } of relations) {
-    adjacent.get(source)?.add(target)
-    adjacent.get(target)?.add(source)
+  const groups = new Map<string, NeighborMemory[]>()
+  for (const memory of memories) {
+    const group = groups.get(memory.category) ?? []
+    group.push(memory)
+    groups.set(memory.category, group)
   }
-  const ordered = new Set<string>()
-  for (const [uuid, neighbors] of adjacent) {
-    if (!neighbors.size || ordered.has(uuid)) continue
-    const group = new Set([uuid])
-    for (const member of group) {
-      for (const neighbor of adjacent.get(member) ?? []) group.add(neighbor)
-      ordered.add(member)
-    }
-  }
-  const columns = Math.min(4, Math.ceil(Math.sqrt(ordered.size)))
-  const positions = new Map(Array.from(ordered, (uuid, index) => [uuid, { x: index % columns * 260, y: Math.floor(index / columns) * 90 }]))
-  let isolated = 0
+  const positions = new Map<string, { x: number; y: number }>()
+  const categories = Array.from(groups)
+  const clusterRadius = Math.max(420, Math.sqrt(memories.length) * 55)
+  categories.forEach(([, group], clusterIndex) => {
+    const clusterAngle = (Math.PI * 2 * clusterIndex) / categories.length - Math.PI / 2
+    const centerX = Math.cos(clusterAngle) * clusterRadius
+    const centerY = Math.sin(clusterAngle) * clusterRadius
+    group.forEach((memory, index) => {
+      const angle = index * 2.4
+      const radius = 24 * Math.sqrt(index)
+      positions.set(memory.memory_uuid, {
+        x: centerX + Math.cos(angle) * radius,
+        y: centerY + Math.sin(angle) * radius,
+      })
+    })
+  })
   const nodes = memories.map((memory) => {
-    const position = positions.get(memory.memory_uuid) ?? {
-      x: (columns + isolated % (columns ? 3 : 5)) * 260 + (columns ? 100 : 0),
-      y: Math.floor(isolated++ / (columns ? 3 : 5)) * 90,
-    }
+    const position = positions.get(memory.memory_uuid) ?? { x: 0, y: 0 }
     return { id: memory.memory_uuid, type: "memoryNode", position, data: { label: memory.title_norm, category: memory.category, isCenter: false } }
   })
   const edges = relations.map((relation) => ({
@@ -97,7 +111,8 @@ function overviewLayout(memories: NeighborMemory[], relations: GraphOverviewRela
     sourceHandle: Position.Bottom,
     targetHandle: Position.Top,
     type: "default",
-    markerEnd: { type: MarkerType.ArrowClosed, color: "currentColor" },
+    markerEnd: { type: MarkerType.ArrowClosed, color: "#8f849f" },
+    style: { stroke: "#8f849f", strokeWidth: 1 + Math.min(relation.weight ?? 0, 100) / 250 },
     data: { relation_type: relation.relation_type, weight: relation.weight, note: relation.note, relation_uuid: relation.relation_uuid },
   }))
   return { nodes, edges }
@@ -105,23 +120,35 @@ function overviewLayout(memories: NeighborMemory[], relations: GraphOverviewRela
 
 // ---- Custom Node ----
 type MemoryNodeData = { label: string; category: string; isCenter: boolean }
-function MemoryNode({ data, selected }: NodeProps) {
+function MemoryNode({ id, data, selected }: NodeProps) {
   const d = data as unknown as MemoryNodeData
+  const allNodes = useNodes()
+  const edges = useEdges()
+  const { zoom } = useViewport()
+  const palette = categoryPalette[d.category.toLowerCase()] ?? categoryPalette.github
+  const degree = edges.filter((edge) => edge.source === id || edge.target === id).length
+  const bubbleSize = d.isCenter ? "size-16" : degree >= 6 ? "size-14" : degree >= 3 ? "size-11" : "size-8"
+  const showLabel = zoom > 0.7 || selected || degree >= 6
+  const cluster = allNodes.filter((node) => (node.data as unknown as MemoryNodeData).category === d.category)
+  const isClusterAnchor = cluster[0]?.id === id
+  const left = Math.min(...cluster.map((node) => node.position.x))
+  const top = Math.min(...cluster.map((node) => node.position.y))
+  const right = Math.max(...cluster.map((node) => node.position.x + (node.width ?? 150)))
+  const bottom = Math.max(...cluster.map((node) => node.position.y + (node.height ?? 76)))
   return (
-    <div className={cn(
-      "group relative min-w-[150px] max-w-[210px] cursor-pointer rounded-lg border bg-card/95 px-3 py-2 text-left shadow-sm transition-all backdrop-blur",
-      selected && "ring-2 ring-foreground/50",
-      d.isCenter ? "border-foreground/70 shadow-md" : "border-border/80 hover:-translate-y-0.5 hover:border-foreground/40 hover:shadow-md"
-    )}>
-      <div className="flex items-center gap-2">
-        <span className={cn("h-2.5 w-2.5 rounded-full", d.isCenter ? "bg-foreground" : "bg-muted-foreground/60")} />
-        <div className="min-w-0">
-          <div className="truncate text-[11px] font-semibold leading-4 text-foreground">{d.label}</div>
-          <div className="mt-0.5 text-[9px] uppercase text-muted-foreground">{d.category}</div>
-        </div>
+    <div className={cn("group relative flex max-w-[150px] cursor-pointer flex-col items-center text-center", selected && "z-10")}>
+      {isClusterAnchor && <div aria-hidden="true" style={{ left: left - cluster[0].position.x - 34, top: top - cluster[0].position.y - 28, width: right - left + 68, height: bottom - top + 56 }} className={cn("pointer-events-none absolute rounded-[45%_55%_58%_42%/48%_42%_58%_52%] border", palette.hull)} />}
+      <span title={d.label} className={cn(
+        "relative z-10 rounded-full border border-white/20 shadow-[0_0_24px] transition-transform motion-safe:group-hover:scale-110",
+        bubbleSize, palette.bubble,
+        selected && "ring-2 ring-white ring-offset-4 ring-offset-[#111]"
+      )} />
+      <div className={cn("relative z-10 mt-2 max-w-full truncate text-[11px] font-medium leading-4 text-white/80 transition-opacity", !showLabel && "opacity-0 group-hover:opacity-100")}>
+        <span title={d.label}>{d.label}</span>
       </div>
+      <div className={cn("relative z-10 max-w-full truncate text-[9px] uppercase tracking-wide text-white/40 transition-opacity", !showLabel && "opacity-0 group-hover:opacity-100")}>{d.category}</div>
       {Object.values(Position).map((side) => (
-        <Handle key={side} id={side} type="source" position={side} className="opacity-60 hover:opacity-100" />
+        <Handle key={side} id={side} type="source" position={side} className={cn("!size-1.5 !border-0", palette.handle)} />
       ))}
     </div>
   )
@@ -142,12 +169,12 @@ function LabeledEdge({ id, sourceX, sourceY, targetX, targetY, markerEnd, data }
   const edgePath = `M ${sourceX},${sourceY} Q ${2 * labelX - midpointX},${2 * labelY - midpointY} ${targetX},${targetY}`
   return (
     <>
-      <BaseEdge id={id} path={edgePath} markerEnd={markerEnd} className="!stroke-foreground/55" style={{ strokeWidth: 1.5 + (relation?.weight ?? 0) / 60 }} />
+      <BaseEdge id={id} path={edgePath} markerEnd={markerEnd} className="!stroke-[#8f849f]/55" style={{ strokeWidth: 1 + Math.min(relation?.weight ?? 0, 100) / 250 }} />
       <EdgeLabelRenderer>
         <div style={{ position: "absolute", transform: `translate(-50%, -50%) translate(${labelX}px,${labelY}px)` }} className="pointer-events-none">
-          <div className="flex items-center gap-1 rounded-full border bg-background/95 px-2 py-1 text-[10px] font-medium text-foreground shadow-sm transition-colors hover:border-foreground/50">
+          <div className="flex items-center gap-1 rounded-full border border-white/10 bg-[#19171d]/90 px-2 py-1 text-[10px] font-medium text-white/65 shadow-sm">
             <span>{relation?.relation_type}</span>
-            {relation?.weight != null && <span className="text-muted-foreground">{relation.weight}</span>}
+            {relation?.weight != null && <span className="text-white/40">{relation.weight}</span>}
           </div>
         </div>
       </EdgeLabelRenderer>
@@ -171,6 +198,9 @@ export function GraphPage() {
   const [searchUuid, setSearchUuid] = useState("")
   const [center, setCenter] = useState<{ uuid: string; title: string; category: string } | null>(null)
   const [neighbors, setNeighbors] = useState<NeighborRelation[]>([])
+  const [selectedDetail, setSelectedDetail] = useState<{ summary: string | null; status: string; updated_at?: string; keywords?: string[] } | null>(null)
+  const [selectedDetailLoading, setSelectedDetailLoading] = useState(false)
+  const [selectedDetailError, setSelectedDetailError] = useState("")
   const [overviewRels, setOverviewRels] = useState<GraphOverviewRelation[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState("")
@@ -178,6 +208,33 @@ export function GraphPage() {
 
   const [nodes, setNodes, onNodesChange] = useNodesState<Node>([])
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([])
+
+  useEffect(() => {
+    if (!center) {
+      setSelectedDetail(null)
+      setSelectedDetailLoading(false)
+      setSelectedDetailError("")
+      return
+    }
+    let current = true
+    setSelectedDetail(null)
+    setSelectedDetailLoading(true)
+    setSelectedDetailError("")
+    void (async () => {
+      for (let offset = 0; ; offset += 100) {
+        const memories = await api.memories.list({ limit: 100, offset, category: center.category })
+        const memory = memories.find((item) => item.memory_uuid === center.uuid)
+        if (memory) {
+          if (current) setSelectedDetail({ summary: memory.summary, status: memory.status, updated_at: memory.updated_at, keywords: memory.keywords })
+          return
+        }
+        if (memories.length < 100) break
+      }
+      if (current) setSelectedDetailError("Memory not found")
+    })().catch(() => { if (current) setSelectedDetailError("Failed to load memory details") })
+      .finally(() => { if (current) setSelectedDetailLoading(false) })
+    return () => { current = false }
+  }, [center?.uuid])
 
   // ---- Edit dialog ----
   const [editRel, setEditRel] = useState<NeighborRelation | null>(null)
@@ -270,10 +327,18 @@ export function GraphPage() {
 
   // ---- Node/Edge clicks ----
   const onNodeClick = useCallback((_: React.MouseEvent, node: Node) => {
-    if (node.id === center?.uuid) return
-    setSearchUuid(node.id)
-    loadMemory(node.id)
-  }, [center, loadMemory])
+    const data = node.data as unknown as MemoryNodeData
+    const connected = edges.filter((edge) => edge.source === node.id || edge.target === node.id)
+    setNeighbors(connected.flatMap((edge) => {
+      const neighborId = edge.source === node.id ? edge.target : edge.source
+      const neighbor = nodes.find((candidate) => candidate.id === neighborId)
+      if (!neighbor) return []
+      const neighborData = neighbor.data as unknown as MemoryNodeData
+      const relation = edge.data as { relation_type?: string; weight?: number | null; note?: string | null } | undefined
+      return [{ relation_uuid: edge.id, direction: edge.source === node.id ? "outgoing" as const : "incoming" as const, relation_type: relation?.relation_type ?? "related", weight: relation?.weight ?? null, note: relation?.note ?? null, memory: { memory_uuid: neighbor.id, category: neighborData.category, title_norm: neighborData.label, summary: null, status: "active" } }]
+    }))
+    setCenter({ uuid: node.id, title: data.label, category: data.category })
+  }, [edges, nodes])
 
   const onEdgeClick = useCallback((_: React.MouseEvent, edge: Edge) => {
     // neighbor 模式：从 neighbors 查找
@@ -414,9 +479,11 @@ export function GraphPage() {
       </div>
 
       {/* ===== Graph Canvas ===== */}
-      <div className="relative min-h-0 flex-1 bg-[radial-gradient(circle_at_20%_20%,hsl(var(--accent))_0,transparent_26%),linear-gradient(135deg,hsl(var(--background)),hsl(var(--muted)))]">
+      <div className="relative min-h-0 flex-1 bg-[#111114]">
+        <div className={cn("absolute inset-0", center && "right-[min(320px,42vw)]")}>
         <ReactFlow
-          key={center?.uuid ?? "overview"}
+          key={`${center?.uuid ?? "overview"}-${nodes.length}`}
+          className="[&_.react-flow__node]:!bg-transparent"
           nodes={nodes}
           edges={edges}
           onNodesChange={onNodesChange}
@@ -432,11 +499,11 @@ export function GraphPage() {
           minZoom={0.15}
           maxZoom={2}
           proOptions={{ hideAttribution: true }}
-          className="[&_.react-flow__node]:!bg-transparent"
         >
-          <Background color="hsl(var(--muted-foreground))" gap={24} size={0.45} />
+          <Background color="#35353d" gap={32} size={0.8} />
           <Controls className="!bg-card !border !rounded-md !shadow-sm [&>button]:!border-border [&>button]:!bg-card [&>button]:!text-foreground [&>button:hover]:!bg-accent" />
         </ReactFlow>
+        </div>
 
         {error && !loading && (
           <div className="absolute top-3 right-3 max-w-md rounded-md border bg-card px-3 py-2 text-xs text-destructive shadow-sm">
@@ -463,12 +530,23 @@ export function GraphPage() {
           </div>
         )}
 
-        {/* Current memory label */}
+        {/* Selected memory details */}
         {center && (
-          <div className="absolute top-3 left-3 bg-card border rounded-md px-3 py-1.5 text-xs shadow-sm">
-            <span className="font-medium">{center.title}</span>
-            <span className="text-muted-foreground ml-2">{neighbors.length} neighbors</span>
-          </div>
+          <aside className="absolute inset-y-0 right-0 z-20 flex w-[min(320px,42vw)] flex-col border-l border-white/10 bg-[#17171a]/95 text-white shadow-2xl backdrop-blur">
+            <header className="flex items-start justify-between gap-3 border-b border-white/10 p-5">
+              <div className="min-w-0"><div className="mb-2 text-[10px] uppercase tracking-[0.18em] text-white/45">{center.category}</div><h2 className="text-lg font-semibold leading-6">{center.title}</h2></div>
+              <button type="button" aria-label="返回总览" onClick={loadOverview} className="rounded p-1 text-xl leading-none text-white/50 hover:bg-white/10 hover:text-white">×</button>
+            </header>
+            <div className="space-y-5 overflow-y-auto p-5">
+              <div><div className="mb-2 text-xs text-white/45">Summary</div><p className="whitespace-pre-wrap text-sm leading-6 text-white/80">{selectedDetail ? selectedDetail.summary || "No summary available." : selectedDetailError || (selectedDetailLoading ? "Loading memory details…" : "Memory details unavailable")}</p></div>
+              <div className="grid grid-cols-2 gap-y-3 text-xs"><div className="text-white/45">Source</div><div className="text-white/75">未记录</div><div className="text-white/45">Status</div><div className="text-white/75">{selectedDetail?.status ?? (selectedDetailError ? "Unavailable" : "Loading")}</div><div className="text-white/45">Updated</div><div className="text-white/75">{selectedDetail?.updated_at ? new Date(selectedDetail.updated_at).toLocaleDateString("zh-CN") : "—"}</div></div>
+              <div><div className="mb-2 text-xs text-white/45">Tags</div><div className="flex flex-wrap gap-1.5">{selectedDetail?.keywords?.length ? selectedDetail.keywords.map((keyword) => <span key={keyword} className="rounded-full border border-white/10 bg-white/5 px-2 py-1 text-[10px] text-white/70">{keyword}</span>) : <span className="text-xs text-white/40">{selectedDetailError || (selectedDetailLoading ? "Loading tags…" : "No tags")}</span>}</div></div>
+              <div><div className="mb-2 text-xs text-white/45">Memory UUID</div><div className="break-all font-mono text-[10px] text-white/70">{center.uuid}</div></div>
+              <div><div className="mb-3 text-xs text-white/45">Connections <span className="ml-1 text-white/70">{neighbors.length}</span></div><div className="space-y-1">
+                {neighbors.slice(0, 20).map((relation) => <div key={relation.relation_uuid} className="rounded-md px-2 py-2 hover:bg-white/5"><div className="text-sm leading-5">{relation.memory.title_norm}</div><div className="mt-1 text-[10px] text-white/40">{relation.direction === "incoming" ? "Incoming" : "Outgoing"} · {relation.relation_type}</div></div>)}
+              </div></div>
+            </div>
+          </aside>
         )}
       </div>
 
