@@ -7,14 +7,6 @@ on:
         description: Release version, for example 2.4.0 or v2.4.0
         required: true
         type: string
-      source_ref:
-        description: Optional source branch or commit SHA (defaults to the selected ref)
-        required: false
-        type: string
-      release_tag:
-        description: Optional existing tag for GitHub Release (leave blank for Actions artifacts only)
-        required: false
-        type: string
       previous_release_tag:
         description: Optional comparison base (defaults to GitHub's previous release)
         required: false
@@ -36,13 +28,12 @@ jobs:
       source_sha: ${{ steps.version.outputs.source_sha }}
     steps:
       - uses: actions/checkout@v6
-        with:
-          ref: ${{ inputs.source_ref || github.sha }}
       - name: Validate version
         id: version
         shell: bash
         env:
           VERSION: ${{ inputs.version }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           VERSION="${VERSION#"${VERSION%%[![:space:]]*}"}"
           VERSION="${VERSION%"${VERSION##*[![:space:]]}"}"
@@ -51,12 +42,20 @@ jobs:
             echo "Version must use MAJOR.MINOR.PATCH, for example 2.4.0" >&2
             exit 1
           fi
-          PACKAGE_VERSION=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml)
+          SOURCE_SHA=$(git rev-parse HEAD)
+          if [[ "$DRY_RUN" != "true" ]]; then
+            if ! git fetch --no-tags origin "refs/tags/v$VERSION"; then
+              echo "Could not fetch existing release tag v$VERSION" >&2
+              exit 1
+            fi
+            SOURCE_SHA=$(git rev-parse 'FETCH_HEAD^{commit}')
+          fi
+          PACKAGE_VERSION=$(git show "$SOURCE_SHA:Cargo.toml" | sed -n 's/^version = "\([^"]*\)"/\1/p')
           if [[ "$VERSION" != "$PACKAGE_VERSION" ]]; then
             echo "Version must match Cargo.toml ($PACKAGE_VERSION)" >&2
             exit 1
           fi
-          printf 'version=%s\nsource_sha=%s\n' "$VERSION" "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          printf 'version=%s\nsource_sha=%s\n' "$VERSION" "$SOURCE_SHA" >> "$GITHUB_OUTPUT"
 
   build:
     needs: validate
@@ -113,7 +112,7 @@ jobs:
 
   publish:
     needs: [validate, build]
-    if: ${{ !inputs.dry_run && inputs.release_tag != '' }}
+    if: ${{ !inputs.dry_run }}
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -125,13 +124,12 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.release_tag }}
+          TAG: v${{ needs.validate.outputs.version }}
           VERSION: ${{ needs.validate.outputs.version }}
           SOURCE_SHA: ${{ needs.validate.outputs.source_sha }}
           PREVIOUS_RELEASE_TAG: ${{ inputs.previous_release_tag }}
         run: |
-          TAG_PATH=$(jq -nr --arg tag "$TAG" '$tag | @uri')
-          TAG_SHA=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG_PATH" --jq .sha)
+          TAG_SHA=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)
           if [[ "$TAG_SHA" != "$SOURCE_SHA" ]]; then
             echo "Release tag $TAG does not match build commit $SOURCE_SHA" >&2
             exit 1
