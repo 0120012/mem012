@@ -135,7 +135,7 @@ pub async fn run(context: &super::ToolContext<'_>, args: &serde_json::Value) -> 
         outcome = rerank_candidates(context, &plan, outcome).await?;
     }
     outcome.results.truncate(plan.effective_limit as usize);
-    print_search_response(context, outcome)
+    print_search_response(context, outcome).await
 }
 
 fn parse_search_request(args: &serde_json::Value) -> ToolResult<SearchRequest> {
@@ -528,12 +528,12 @@ fn apply_rerank_results(
     results
 }
 
-fn print_search_response(
+async fn print_search_response(
     context: &super::ToolContext<'_>,
     outcome: SearchOutcome,
 ) -> ToolResult<()> {
-    // What：输出 search_memory 的成功 JSON 响应。
-    // Why：统一在输出边界决定可见字段，避免召回和重排阶段拼装响应。
+    // What：补齐最终候选的更新时间并输出搜索响应。
+    // Why：两路召回复用同一次工作态查询，只读取最终返回的候选。
     let rerank = outcome.rerank;
     let failed = outcome.errors.contains(&"keyword_recall_failed")
         && outcome.errors.contains(&"vector_recall_failed");
@@ -542,15 +542,34 @@ fn print_search_response(
         [code] => serde_json::json!(code),
         codes => serde_json::json!(codes),
     };
+    let mut updated_at_by_uuid = std::collections::HashMap::new();
+    if !outcome.results.is_empty() {
+        let uuids: Vec<_> = outcome
+            .results
+            .iter()
+            .map(|candidate| candidate.memory_uuid.as_str())
+            .collect();
+        let rows = sqlx::query_as::<_, (String, String)>(
+            "SELECT uuid::text, updated_at::text FROM memory_units
+             WHERE uuid = ANY($1::text[]::uuid[]) AND status IN ('active', 'pending')",
+        )
+        .bind(&uuids)
+        .fetch_all(context.profile_pool)
+        .await?;
+        updated_at_by_uuid.extend(rows);
+    }
     let results = outcome
         .results
         .into_iter()
-        .map(|candidate| {
+        .filter_map(|candidate| {
+            // 召回后被并发删除的记忆不再是可返回的候选。
+            let updated_at = updated_at_by_uuid.get(&candidate.memory_uuid)?;
             let mut result = serde_json::json!({
                 "memory_uuid": candidate.memory_uuid,
                 "title_norm": candidate.title_norm,
                 "status": candidate.status,
                 "summary": candidate.summary,
+                "updated_at": updated_at,
                 "matched_fields": candidate.matched_fields
             });
             if let Some(content_preview) = candidate.content_preview {
@@ -559,7 +578,7 @@ fn print_search_response(
             if rerank {
                 result["score"] = serde_json::json!(candidate.score);
             }
-            result
+            Some(result)
         })
         .collect::<Vec<_>>();
     let count = results.len();
