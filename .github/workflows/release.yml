@@ -4,8 +4,20 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Release version, for example 2.4.0
+        description: Release version, for example 2.4.0 or v2.4.0
         required: true
+        type: string
+      source_ref:
+        description: Optional source branch or commit SHA (defaults to the selected ref)
+        required: false
+        type: string
+      release_tag:
+        description: Optional existing tag for GitHub Release (leave blank for Actions artifacts only)
+        required: false
+        type: string
+      previous_release_tag:
+        description: Optional comparison base (defaults to GitHub's previous release)
+        required: false
         type: string
       dry_run:
         description: Build binaries without creating a GitHub release
@@ -19,25 +31,32 @@ permissions:
 jobs:
   validate:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      source_sha: ${{ steps.version.outputs.source_sha }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
       - name: Validate version
+        id: version
+        shell: bash
         env:
           VERSION: ${{ inputs.version }}
         run: |
+          VERSION="${VERSION#"${VERSION%%[![:space:]]*}"}"
+          VERSION="${VERSION%"${VERSION##*[![:space:]]}"}"
+          VERSION="${VERSION#v}"
           if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Version must use MAJOR.MINOR.PATCH, for example 2.4.0" >&2
             exit 1
           fi
-          PACKAGE_VERSION=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          PACKAGE_VERSION=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml)
           if [[ "$VERSION" != "$PACKAGE_VERSION" ]]; then
             echo "Version must match Cargo.toml ($PACKAGE_VERSION)" >&2
             exit 1
           fi
-          if [[ "${{ inputs.dry_run }}" != "true" ]] && git ls-remote --tags origin "refs/tags/v$VERSION" | grep -q .; then
-            echo "Release tag v$VERSION already exists" >&2
-            exit 1
-          fi
+          printf 'version=%s\nsource_sha=%s\n' "$VERSION" "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   build:
     needs: validate
@@ -71,6 +90,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.validate.outputs.source_sha }}
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --locked --release
       - name: Stage binary
@@ -81,18 +102,18 @@ jobs:
       - name: Package binary on Windows
         if: runner.os == 'Windows'
         shell: pwsh
-        run: Compress-Archive -Path "dist/mem012-${{ matrix.platform }}_${{ matrix.architecture }}${{ matrix.extension }}" -DestinationPath "dist/mem012-v${{ inputs.version }}-${{ matrix.platform }}_${{ matrix.architecture }}.zip"
+        run: Compress-Archive -Path "dist/mem012-${{ matrix.platform }}_${{ matrix.architecture }}${{ matrix.extension }}" -DestinationPath "dist/mem012-v${{ needs.validate.outputs.version }}-${{ matrix.platform }}_${{ matrix.architecture }}.zip"
       - name: Package binary on Linux and macOS
         if: runner.os != 'Windows'
-        run: zip -j "dist/mem012-v${{ inputs.version }}-${{ matrix.platform }}_${{ matrix.architecture }}.zip" "dist/mem012-${{ matrix.platform }}_${{ matrix.architecture }}${{ matrix.extension }}"
+        run: zip -j "dist/mem012-v${{ needs.validate.outputs.version }}-${{ matrix.platform }}_${{ matrix.architecture }}.zip" "dist/mem012-${{ matrix.platform }}_${{ matrix.architecture }}${{ matrix.extension }}"
       - uses: actions/upload-artifact@v6
         with:
-          name: mem012-v${{ inputs.version }}-${{ matrix.platform }}_${{ matrix.architecture }}
+          name: mem012-v${{ needs.validate.outputs.version }}-${{ matrix.platform }}_${{ matrix.architecture }}
           path: dist/*.zip
 
   publish:
-    needs: build
-    if: ${{ !inputs.dry_run }}
+    needs: [validate, build]
+    if: ${{ !inputs.dry_run && inputs.release_tag != '' }}
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -100,10 +121,23 @@ jobs:
       - uses: actions/download-artifact@v7
         with:
           path: release
-      - uses: softprops/action-gh-release@v3
-        with:
-          tag_name: v${{ inputs.version }}
-          name: mem012 v${{ inputs.version }}
-          target_commitish: ${{ github.sha }}
-          files: release/*/*
-          fail_on_unmatched_files: true
+      - name: Publish release for an existing tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          SOURCE_SHA: ${{ needs.validate.outputs.source_sha }}
+          PREVIOUS_RELEASE_TAG: ${{ inputs.previous_release_tag }}
+        run: |
+          TAG_PATH=$(jq -nr --arg tag "$TAG" '$tag | @uri')
+          TAG_SHA=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG_PATH" --jq .sha)
+          if [[ "$TAG_SHA" != "$SOURCE_SHA" ]]; then
+            echo "Release tag $TAG does not match build commit $SOURCE_SHA" >&2
+            exit 1
+          fi
+          notes_args=(--generate-notes)
+          if [[ -n "$PREVIOUS_RELEASE_TAG" ]]; then
+            notes_args+=(--notes-start-tag "$PREVIOUS_RELEASE_TAG")
+          fi
+          gh release create --repo "$GITHUB_REPOSITORY" --title "mem012 v$VERSION" --verify-tag "${notes_args[@]}" -- "$TAG" release/*/*.zip
