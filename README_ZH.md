@@ -2,7 +2,7 @@
 
 mem012 是一个所有Agent的CLI 记忆系统，提供持久化记忆与 RAG 检索能力，并支持通过 Web 端管理记忆。
 
-<img src="frontend/public/mem012-system.png" alt="MEM012 架构图" width="600">
+<img src="frontend/public/mem012-system-black-clear.png" alt="MEM012 架构图" width="600">
 
 ## 让每个 Agent 都拥有长期记忆
 

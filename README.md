@@ -2,7 +2,7 @@
 
 mem012 is a CLI memory system for all Agents. It provides persistent memory and RAG retrieval, with a Web interface for managing memories.
 
-<img src="frontend/public/mem012-system.png" alt="MEM012 system architecture" width="600">
+<img src="frontend/public/mem012-system-black-clear.png" alt="MEM012 system architecture" width="600">
 
 ## Give Every Agent Long-Term Memory
 

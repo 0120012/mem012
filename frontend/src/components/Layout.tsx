@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button"
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
-import { LayoutDashboard, Box, FileText, Clock, LogOut, Menu, X, Monitor, Moon, Sun, ChevronDown, ChevronRight, ChevronsUpDown, GitBranch, ShieldCheck, Trash2, Folder, Layers3 } from "lucide-react"
+import { LayoutDashboard, FileText, Clock, LogOut, Menu, X, Monitor, Moon, Sun, ChevronDown, ChevronRight, ChevronsUpDown, GitBranch, ShieldCheck, Trash2, Folder, Layers3 } from "lucide-react"
 import { useState, useEffect } from "react"
 import { cn } from "@/lib/utils"
 import { api } from "@/api/client"
@@ -162,7 +162,7 @@ export function Layout() {
         {/* 品牌和项目切换分行，保持导航层级清晰。 */}
         <div className="workspace-brand-row flex shrink-0 items-center border-b px-5">
           <Link to={projectHref("/dashboard")} className="flex items-center gap-2.5 rounded-md text-foreground transition-opacity hover:opacity-75">
-            <span className="workspace-mark flex size-9 shrink-0 items-center justify-center rounded-[11px]"><Box aria-hidden="true" className="size-[21px]" strokeWidth={1.7} /></span>
+            <span className="flex size-9 shrink-0 items-center justify-center overflow-hidden rounded-[11px] bg-black"><img src="/mem-thick-black.png" alt="" className="size-full scale-[1.8] object-cover" /></span>
             <span className="text-[22px] font-bold tracking-[-0.06em]">Mem</span>
           </Link>
         </div>
@@ -249,7 +249,7 @@ export function Layout() {
       )}>
         <div className="workspace-brand-row flex shrink-0 items-center justify-between border-b px-4">
           <Link to={projectHref("/dashboard")} onClick={closeMobileSidebar} className="flex items-center gap-2.5 text-foreground">
-            <span className="workspace-mark flex size-9 shrink-0 items-center justify-center rounded-[11px]"><Box aria-hidden="true" className="size-[21px]" strokeWidth={1.7} /></span>
+            <span className="flex size-9 shrink-0 items-center justify-center overflow-hidden rounded-[11px] bg-black"><img src="/mem-thick-black.png" alt="" className="size-full scale-[1.8] object-cover" /></span>
             <span className="text-[22px] font-bold tracking-[-0.06em]">Mem</span>
           </Link>
           <Button variant="ghost" size="icon" aria-label={t("关闭侧栏", "Close sidebar")} onClick={closeMobileSidebar}><X className="h-4 w-4" /></Button>
