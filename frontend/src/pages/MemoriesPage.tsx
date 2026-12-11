@@ -12,13 +12,9 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { cn } from "@/lib/utils"
-import { CalendarDays, ChevronDown, ChevronRight, Copy, Folder, Minus, Pencil, Plus, X } from "lucide-react"
-
-const statusLabel: Record<string, string> = {
-  active: "活跃",
-  archived: "已归档",
-  deleted: "已删除",
-}
+import { useLanguage } from "@/lib/language"
+import { enUS, zhCN } from "react-day-picker/locale"
+import { CalendarDays, ChevronDown, ChevronRight, Copy, Folder, LibraryBig, Minus, Pencil, Plus, X } from "lucide-react"
 
 type MonacoEditor = import("monaco-editor").editor.IStandaloneCodeEditor
 
@@ -110,6 +106,12 @@ function dateToInputValue(date: Date) {
 }
 
 export function MemoriesPage() {
+  const { language, t } = useLanguage()
+  const statusLabel: Record<string, string> = {
+    active: t("活跃", "Active"),
+    archived: t("已归档", "Archived"),
+    deleted: t("已删除", "Deleted"),
+  }
   const { activeProject } = useAuth()
   const [searchParams, setSearchParams] = useSearchParams()
   const [memories, setMemories] = useState<MemoryItem[]>([])
@@ -139,7 +141,7 @@ export function MemoriesPage() {
   const memoryFilter = memoryFilterInput.trim().toLocaleLowerCase("zh-CN")
   const [debouncedFilter, setDebouncedFilter] = useState(filterQuery)
   const dateField: MemoryDateField = searchParams.get("date_field") === "created_at" ? "created_at" : "updated_at"
-  const dateFieldLabel = dateField === "created_at" ? "创建时间" : "更新时间"
+  const dateFieldLabel = dateField === "created_at" ? t("创建时间", "Created at") : t("更新时间", "Updated at")
   const dateFrom = searchParams.get("date_from")?.trim() || ""
   const dateTo = searchParams.get("date_to")?.trim() || ""
   const page = parseMemoryPage(searchParams.get("page"))
@@ -178,10 +180,10 @@ export function MemoriesPage() {
       setMemories(data || [])
     } catch (e) {
       setMemories([])
-      setError(e instanceof Error ? e.message : "加载失败")
+      setError(e instanceof Error ? e.message : t("加载失败", "Could not load"))
     }
     setLoading(false)
-  }, [])
+  }, [t])
 
   const updateMemoryFilter = (value: string) => {
     const params = new URLSearchParams(searchParams)
@@ -295,11 +297,11 @@ export function MemoriesPage() {
   const addKeyword = () => {
     const keyword = keywordDraft.trim()
     if (!keyword) {
-      setKeywordError("关键词不能为空")
+      setKeywordError(t("关键词不能为空", "Enter a keyword"))
       return
     }
     if (editorKeywords.includes(keyword)) {
-      setKeywordError("关键词已存在")
+      setKeywordError(t("关键词已存在", "This keyword already exists"))
       return
     }
     setEditorKeywords((current) => [...current, keyword])
@@ -310,7 +312,7 @@ export function MemoriesPage() {
 
   const removeKeyword = (keyword: string) => {
     if (editorKeywords.length <= 1) {
-      setKeywordError("关键词至少保留一个")
+      setKeywordError(t("关键词至少保留一个", "Keep at least one keyword"))
       return
     }
     setEditorKeywords((current) => current.filter((item) => item !== keyword))
@@ -330,7 +332,7 @@ export function MemoriesPage() {
     if (!selectedMemory) return
     const title = titleInputRef.current?.value.trim() || ""
     if (!title || !contentDraft.trim() || editorKeywords.length === 0) {
-      setKeywordError("标题、内容和关键词不能为空")
+      setKeywordError(t("标题、内容和关键词不能为空", "Title, content, and keywords are required"))
       return
     }
     const summary = summaryInputRef.current?.value.trim() || ""
@@ -348,10 +350,10 @@ export function MemoriesPage() {
       setIsEditing(false)
     } catch (error) {
       if (error instanceof ApiError && error.code === "MEMORY_UPDATE_CONFLICT") {
-        setKeywordError("记忆已被更新，请刷新后重试")
+        setKeywordError(t("记忆已被更新，请刷新后重试", "This memory has changed. Refresh and try again."))
         return
       }
-      setKeywordError(error instanceof Error ? error.message : "保存失败")
+      setKeywordError(error instanceof Error ? error.message : t("保存失败", "Could not save"))
     }
   }
 
@@ -365,7 +367,7 @@ export function MemoriesPage() {
     const content = String(form.get("content") || "").trim()
     const keywords = String(form.get("keywords") || "").split(/[，,]/).map((item) => item.trim()).filter(Boolean)
     if (!title || !content || keywords.length === 0) {
-      setCreateError("标题、内容和关键词不能为空")
+      setCreateError(t("标题、内容和关键词不能为空", "Title, content, and keywords are required"))
       return
     }
     setCreating(true)
@@ -384,32 +386,32 @@ export function MemoriesPage() {
       window.dispatchEvent(new Event("changes-updated"))
       await fetchCurrentMemories()
     } catch (error) {
-      setCreateError(error instanceof Error ? error.message : "创建失败")
+      setCreateError(error instanceof Error ? error.message : t("创建失败", "Could not create"))
     } finally {
       setCreating(false)
     }
   }
 
   return (
-    <div className="mx-auto max-w-7xl p-4 sm:p-6">
-      <div className="flex items-center justify-between mb-4">
-        <h1 className="text-lg font-semibold text-foreground">{memoryFilter || categoryFilter || "记忆"}</h1>
+    <div className="workspace-page">
+      <div className="workspace-page-heading">
+        <h1>{memoryFilter || categoryFilter || t("记忆", "Memories")}</h1>
         <div className="flex items-center gap-2">
-          <Button variant="outline" size="sm" onClick={() => { setCreateError(""); setCreateOpen(true) }}>
-            <Plus className="h-4 w-4" />新建
+          <Button size="sm" onClick={() => { setCreateError(""); setCreateOpen(true) }}>
+            <Plus className="h-4 w-4" />{t("新建", "New memory")}
           </Button>
-          <Button variant="outline" size="sm" onClick={fetchCurrentMemories} disabled={loading}>刷新</Button>
+          <Button variant="outline" size="sm" onClick={fetchCurrentMemories} disabled={loading}>{t("刷新", "Refresh")}</Button>
         </div>
       </div>
       <Dialog open={createOpen} onOpenChange={setCreateOpen}>
         <DialogContent className="max-h-[90vh] overflow-auto">
           <DialogHeader>
-            <DialogTitle>新建记忆</DialogTitle>
-            <DialogDescription>填写记忆内容后提交，提交后等待审核。</DialogDescription>
+            <DialogTitle>{t("新建记忆", "New memory")}</DialogTitle>
+            <DialogDescription>{t("填写记忆内容后提交，提交后等待审核。", "Submit a memory for review.")}</DialogDescription>
           </DialogHeader>
           <form onSubmit={createMemory} className="grid gap-4">
             <div className="grid gap-2">
-              <Label htmlFor="create-memory-category">类别</Label>
+              <Label htmlFor="create-memory-category">{t("类别", "Category")}</Label>
               <select
                 id="create-memory-category"
                 name="category"
@@ -419,66 +421,66 @@ export function MemoriesPage() {
                 className="flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-base shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 md:text-sm"
               >
                 {categoryOptions.length === 0 ? (
-                  <option value="">暂无可用类别</option>
+                  <option value="">{t("暂无可用类别", "No categories available")}</option>
                 ) : (
                   categoryOptions.map((category) => <option key={category} value={category}>{category}</option>)
                 )}
               </select>
             </div>
             <div className="grid gap-2">
-              <Label htmlFor="create-memory-title">标题 <span className="text-destructive">*</span></Label>
+              <Label htmlFor="create-memory-title">{t("标题", "Title")} <span className="text-destructive">*</span></Label>
               <Input id="create-memory-title" name="title" autoFocus />
             </div>
             <div className="grid gap-2">
-              <Label htmlFor="create-memory-summary">摘要</Label>
+              <Label htmlFor="create-memory-summary">{t("摘要", "Summary")}</Label>
               <textarea id="create-memory-summary" name="summary" className="min-h-20 w-full rounded-md border border-input bg-transparent px-3 py-2 text-sm shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring" />
             </div>
             <div className="grid gap-2">
-              <Label htmlFor="create-memory-recall-when">召回时机</Label>
+              <Label htmlFor="create-memory-recall-when">{t("召回时机", "When to recall")}</Label>
               <textarea id="create-memory-recall-when" name="recall_when" className="min-h-20 w-full rounded-md border border-input bg-transparent px-3 py-2 text-sm shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring" />
             </div>
             <div className="grid gap-2">
-              <Label htmlFor="create-memory-keywords">关键词 <span className="text-destructive">*</span></Label>
-              <Input id="create-memory-keywords" name="keywords" placeholder="多个关键词用逗号分隔" />
+              <Label htmlFor="create-memory-keywords">{t("关键词", "Keywords")} <span className="text-destructive">*</span></Label>
+              <Input id="create-memory-keywords" name="keywords" placeholder={t("多个关键词用逗号分隔", "Separate keywords with commas")} />
             </div>
             <div className="grid gap-2">
-              <Label htmlFor="create-memory-content">内容 <span className="text-destructive">*</span></Label>
+              <Label htmlFor="create-memory-content">{t("内容", "Content")} <span className="text-destructive">*</span></Label>
               <textarea id="create-memory-content" name="content" className="min-h-40 w-full rounded-md border border-input bg-transparent px-3 py-2 text-sm shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring" />
             </div>
             {createError && <p className="text-sm text-destructive">{createError}</p>}
             <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setCreateOpen(false)}>取消</Button>
-              <Button type="submit" disabled={creating}>{creating ? "提交中..." : "创建"}</Button>
+              <Button type="button" variant="outline" onClick={() => setCreateOpen(false)}>{t("取消", "Cancel")}</Button>
+              <Button type="submit" disabled={creating}>{creating ? t("提交中...", "Submitting…") : t("创建", "Create")}</Button>
             </DialogFooter>
           </form>
         </DialogContent>
       </Dialog>
-      <div className="mb-4 grid gap-3">
-        <div className="rounded-md border bg-card p-3">
+      <div className="mb-5 grid gap-3">
+        <div className="workspace-content-card border bg-card p-3 sm:p-4">
           <div className="grid gap-2">
-            <Label htmlFor="memory-filter">搜索</Label>
+            <Label htmlFor="memory-filter">{t("搜索", "Search")}</Label>
             <Input
               id="memory-filter"
               value={memoryFilterInput}
               onChange={handleMemoryFilterChange}
               onCompositionStart={handleMemoryFilterCompositionStart}
               onCompositionEnd={handleMemoryFilterCompositionEnd}
-              placeholder="搜索 UUID、标题、摘要、关键词、召回时机或内容"
+              placeholder={t("搜索 UUID、标题、摘要、关键词、召回时机或内容", "Search by UUID, title, summary, keywords, recall criteria, or content")}
             />
           </div>
         </div>
-        <div className="grid gap-3 rounded-md border bg-card p-3 sm:grid-cols-[220px_minmax(0,1fr)] lg:grid-cols-[220px_320px_minmax(0,1fr)]">
+        <div className="workspace-content-card grid gap-3 border bg-card p-3 sm:grid-cols-[220px_minmax(0,1fr)] sm:p-4 lg:grid-cols-[220px_320px_minmax(0,1fr)]">
           <div className="grid gap-2">
-            <Label>类别</Label>
+            <Label>{t("类别", "Category")}</Label>
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button variant="outline" className="justify-between">
-                  <span className="truncate">{categoryFilter || "全部类别"}</span>
+                  <span className="truncate">{categoryFilter || t("全部类别", "All categories")}</span>
                   <ChevronDown className="h-4 w-4 shrink-0 text-muted-foreground" />
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="start" className="max-h-72 w-56 overflow-auto">
-                <DropdownMenuItem onClick={() => updateCategoryFilter("")}>全部类别</DropdownMenuItem>
+                <DropdownMenuItem onClick={() => updateCategoryFilter("")}>{t("全部类别", "All categories")}</DropdownMenuItem>
                 {categories.map((category) => (
                   <DropdownMenuItem key={category} onClick={() => updateCategoryFilter(category)}>{category}</DropdownMenuItem>
                 ))}
@@ -495,21 +497,22 @@ export function MemoriesPage() {
                   </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="start">
-                  <DropdownMenuItem onClick={() => updateDateField("updated_at")}>更新时间</DropdownMenuItem>
-                  <DropdownMenuItem onClick={() => updateDateField("created_at")}>创建时间</DropdownMenuItem>
+                  <DropdownMenuItem onClick={() => updateDateField("updated_at")}>{t("更新时间", "Updated at")}</DropdownMenuItem>
+                  <DropdownMenuItem onClick={() => updateDateField("created_at")}>{t("创建时间", "Created at")}</DropdownMenuItem>
                 </DropdownMenuContent>
               </DropdownMenu>
             </div>
             <div className="grid grid-cols-2 gap-2">
               <Popover open={dateFromOpen} onOpenChange={setDateFromOpen}>
                 <PopoverTrigger asChild>
-                  <Button variant="outline" className={cn("justify-start text-left font-normal", !dateFrom && "text-muted-foreground")} aria-label={`${dateFieldLabel}开始日期`}>
+                  <Button variant="outline" className={cn("justify-start text-left font-normal", !dateFrom && "text-muted-foreground")} aria-label={t(`${dateFieldLabel}开始日期`, `${dateFieldLabel}: start date`)}>
                     <CalendarDays className="h-4 w-4" />
-                    {dateFrom || "开始日期"}
+                    {dateFrom || t("开始日期", "Start date")}
                   </Button>
                 </PopoverTrigger>
                 <PopoverContent align="start" className="min-w-[340px] p-0">
                   <Calendar
+                    locale={language === "zh-CN" ? zhCN : enUS}
                     className="p-5 w-full"
                     style={{ "--cell-size": "3rem" } as CSSProperties}
                     mode="single"
@@ -522,7 +525,7 @@ export function MemoriesPage() {
                   {dateFrom && (
                     <div className="flex justify-end border-t px-3 py-2">
                       <Button variant="ghost" size="sm" className="h-7 gap-1 text-xs text-muted-foreground hover:text-foreground" onClick={() => { updateDateFilter("date_from", ""); setDateFromOpen(false) }}>
-                        <X className="h-3 w-3" />清除
+                        <X className="h-3 w-3" />{t("清除", "Clear")}
                       </Button>
                     </div>
                   )}
@@ -530,13 +533,14 @@ export function MemoriesPage() {
               </Popover>
               <Popover open={dateToOpen} onOpenChange={setDateToOpen}>
                 <PopoverTrigger asChild>
-                  <Button variant="outline" className={cn("justify-start text-left font-normal", !dateTo && "text-muted-foreground")} aria-label={`${dateFieldLabel}结束日期`}>
+                  <Button variant="outline" className={cn("justify-start text-left font-normal", !dateTo && "text-muted-foreground")} aria-label={t(`${dateFieldLabel}结束日期`, `${dateFieldLabel}: end date`)}>
                     <CalendarDays className="h-4 w-4" />
-                    {dateTo || "结束日期"}
+                    {dateTo || t("结束日期", "End date")}
                   </Button>
                 </PopoverTrigger>
                 <PopoverContent align="start" className="min-w-[340px] p-0">
                   <Calendar
+                    locale={language === "zh-CN" ? zhCN : enUS}
                     className="p-5 w-full"
                     style={{ "--cell-size": "3rem" } as CSSProperties}
                     mode="single"
@@ -549,7 +553,7 @@ export function MemoriesPage() {
                   {dateTo && (
                     <div className="flex justify-end border-t px-3 py-2">
                       <Button variant="ghost" size="sm" className="h-7 gap-1 text-xs text-muted-foreground hover:text-foreground" onClick={() => { updateDateFilter("date_to", ""); setDateToOpen(false) }}>
-                        <X className="h-3 w-3" />清除
+                        <X className="h-3 w-3" />{t("清除", "Clear")}
                       </Button>
                     </div>
                   )}
@@ -558,46 +562,46 @@ export function MemoriesPage() {
             </div>
           </div>
           <div className="text-xs text-muted-foreground sm:col-span-2 lg:col-span-1 lg:self-end lg:text-right">
-            当前页结果 {visibleMemories.length} 条 · 第 {page} 页
+            {t(`当前页结果 ${visibleMemories.length} 条 · 第 ${page} 页`, `${visibleMemories.length} results · Page ${page}`)}
           </div>
           {(memoryFilterInput.trim() || dateFrom || dateTo) && (
             <div className="flex min-h-6 flex-wrap gap-2 sm:col-span-2 lg:col-span-3">
-              {memoryFilterInput.trim() && <Badge variant="outline">搜索：{memoryFilterInput.trim()}</Badge>}
-              {(dateFrom || dateTo) && <Badge variant="outline">{dateFieldLabel}：{dateFrom || "不限"} - {dateTo || "不限"}</Badge>}
+              {memoryFilterInput.trim() && <Badge variant="outline">{t("搜索：", "Search: ")}{memoryFilterInput.trim()}</Badge>}
+              {(dateFrom || dateTo) && <Badge variant="outline">{dateFieldLabel}：{dateFrom || t("不限", "Any")} - {dateTo || t("不限", "Any")}</Badge>}
             </div>
           )}
           </div>
       </div>
 
       {loading ? (
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
-          {Array.from({ length: 8 }).map((_, i) => <Skeleton key={i} className="h-48 w-full rounded-md" />)}
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
+          {Array.from({ length: 8 }).map((_, i) => <Skeleton key={i} className="workspace-content-card h-48 w-full" />)}
         </div>
       ) : error ? (
         <div className="text-center py-12">
           <p className="text-destructive mb-3">{error}</p>
-          <Button variant="outline" size="sm" onClick={fetchCurrentMemories}>重试</Button>
+          <Button variant="outline" size="sm" onClick={fetchCurrentMemories}>{t("重试", "Retry")}</Button>
         </div>
       ) : memories.length === 0 ? (
-        <p className="text-muted-foreground text-center py-12">暂无记忆</p>
+        <div className="workspace-empty"><LibraryBig aria-hidden="true" /><p>{t("暂无记忆", "No memories yet")}</p></div>
       ) : visibleMemories.length === 0 && memoryFilter ? (
-        <p className="text-muted-foreground text-center py-12">没有匹配的记忆</p>
+        <div className="workspace-empty"><LibraryBig aria-hidden="true" /><p>{t("没有匹配的记忆", "No matching memories")}</p></div>
       ) : visibleMemories.length === 0 ? (
-        <p className="text-muted-foreground text-center py-12">该分类暂无记忆</p>
+        <div className="workspace-empty"><LibraryBig aria-hidden="true" /><p>{t("该分类暂无记忆", "No memories in this category")}</p></div>
       ) : (
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
           {visibleMemories.map((m) => {
             const isSelected = selectedUuid === m.memory_uuid
             return (
               <div
                 key={m.memory_uuid}
                 className={cn(
-                  "group flex h-48 min-w-0 flex-col overflow-hidden rounded-md border bg-card shadow-sm transition-[background-color,border-color,box-shadow] hover:border-primary/30 hover:shadow-md",
+                  "workspace-content-card group flex h-48 min-w-0 flex-col overflow-hidden border bg-card transition-[background-color,border-color,box-shadow] hover:border-primary/30 hover:shadow-md",
                   isSelected && "border-primary/70 bg-accent/20 shadow-md ring-1 ring-primary/15"
                 )}
               >
                 <div
-                  className="flex min-h-0 flex-1 cursor-pointer flex-col gap-3 p-3"
+                  className="flex min-h-0 flex-1 cursor-pointer flex-col gap-3 p-4"
                   onClick={() => toggleCard(m)}
                 >
                   <div className="flex min-w-0 items-start gap-2">
@@ -606,7 +610,7 @@ export function MemoriesPage() {
                       {statusLabel[m.status] || m.status}
                     </Badge>
                   </div>
-                  <p className="line-clamp-3 min-h-[3.75rem] border-l-2 border-border pl-2 text-xs leading-5 text-muted-foreground">{m.summary || "暂无摘要"}</p>
+                  <p className="line-clamp-3 min-h-[3.75rem] border-l-2 border-border pl-2 text-xs leading-5 text-muted-foreground">{m.summary || t("暂无摘要", "No summary")}</p>
                   <div className="flex min-h-5 flex-wrap gap-1 overflow-hidden">
                     {m.keywords?.slice(0, 3).map((keyword) => (
                       <Badge key={keyword} variant="outline" className="max-w-24 truncate px-1.5 py-0 text-[10px] font-normal">
@@ -615,7 +619,7 @@ export function MemoriesPage() {
                     ))}
                     {m.has_open_change && (
                       <Link to={`${projectPrefix}/changes`} onClick={(e) => e.stopPropagation()}>
-                        <Badge variant="outline" className="text-[10px] border-destructive text-destructive">变更</Badge>
+                        <Badge variant="outline" className="text-[10px] border-destructive text-destructive">{t("变更", "Change")}</Badge>
                       </Link>
                     )}
                   </div>
@@ -626,7 +630,7 @@ export function MemoriesPage() {
                     </span>
                     <span className="flex shrink-0 items-center gap-1.5">
                       <CalendarDays className="h-3.5 w-3.5" />
-                      <span>{new Date(m.updated_at).toLocaleDateString("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit" })}</span>
+                      <span>{new Date(m.updated_at).toLocaleDateString(language, { year: "numeric", month: "2-digit", day: "2-digit" })}</span>
                     </span>
                   </div>
                 </div>
@@ -637,23 +641,23 @@ export function MemoriesPage() {
       )}
       {(page > 1 || canGoNext) && (
         <div className="flex items-center justify-center gap-3 pt-4">
-          <Button variant="outline" size="sm" onClick={() => updatePage(page - 1)} disabled={loading || page <= 1}>上一页</Button>
-          <span className="text-xs text-muted-foreground">第 {page} 页</span>
-          <Button variant="outline" size="sm" onClick={() => updatePage(page + 1)} disabled={loading || !canGoNext}>下一页</Button>
+          <Button variant="outline" size="sm" onClick={() => updatePage(page - 1)} disabled={loading || page <= 1}>{t("上一页", "Previous")}</Button>
+          <span className="text-xs text-muted-foreground">{t(`第 ${page} 页`, `Page ${page}`)}</span>
+          <Button variant="outline" size="sm" onClick={() => updatePage(page + 1)} disabled={loading || !canGoNext}>{t("下一页", "Next")}</Button>
         </div>
       )}
       {selectedMemory && (
         <>
           <button
             type="button"
-            aria-label="关闭编辑框"
+            aria-label={t("关闭编辑框", "Close editor")}
             className="fixed inset-0 z-30 cursor-default bg-black/5"
             onClick={closeSelectedMemory}
           />
           <aside className="fixed inset-y-0 right-0 z-40 w-full max-w-xl border-l bg-background shadow-xl sm:w-[520px]">
             <button
               type="button"
-              aria-label="收回编辑框"
+              aria-label={t("收回编辑框", "Dismiss editor")}
               className="absolute left-2 top-1/2 z-10 flex h-11 w-8 -translate-y-1/2 items-center justify-center rounded-md border bg-background text-muted-foreground shadow-sm hover:bg-accent sm:left-0 sm:-translate-x-full sm:rounded-l-md"
               onClick={closeSelectedMemory}
             >
@@ -661,22 +665,22 @@ export function MemoriesPage() {
             </button>
             <div key={`${selectedMemory.memory_uuid}-${isEditing}`} className="flex h-full flex-col gap-4 overflow-auto p-5">
               <div className="flex items-center justify-between gap-3">
-                <h2 className="text-sm font-semibold">{isEditing ? "记忆编辑" : "记忆详情"}</h2>
+                <h2 className="text-sm font-semibold">{isEditing ? t("记忆编辑", "Edit memory") : t("记忆详情", "Memory details")}</h2>
                 <div className="flex items-center gap-2">
                   {isEditing ? (
                     <>
-                      <Button type="button" variant="outline" size="sm" onClick={cancelEditing}>取消</Button>
-                      <Button type="button" size="sm" onClick={saveSelectedMemory}>确认</Button>
+                      <Button type="button" variant="outline" size="sm" onClick={cancelEditing}>{t("取消", "Cancel")}</Button>
+                      <Button type="button" size="sm" onClick={saveSelectedMemory}>{t("确认", "Confirm")}</Button>
                     </>
                   ) : (
                     <>
                       <Button type="button" variant="outline" size="sm" className="w-28 justify-center gap-2" onClick={copySelectedUuid}>
                         <Copy className="h-4 w-4" />
-                        {copiedUuid === selectedMemory.memory_uuid ? "已复制" : "复制 UUID"}
+                        {copiedUuid === selectedMemory.memory_uuid ? t("已复制", "Copied") : t("复制 UUID", "Copy UUID")}
                       </Button>
                       <Button type="button" size="sm" className="w-28 justify-center gap-2" onClick={() => setIsEditing(true)}>
                         <Pencil className="h-4 w-4" />
-                        编辑
+                        {t("编辑", "Edit")}
                       </Button>
                     </>
                   )}
@@ -685,11 +689,11 @@ export function MemoriesPage() {
               {isEditing ? (
                 <>
                   <div className="grid gap-2">
-                    <Label htmlFor="memory-title">标题</Label>
+                    <Label htmlFor="memory-title">{t("标题", "Title")}</Label>
                     <Input id="memory-title" ref={titleInputRef} defaultValue={selectedMemory.title_norm} />
                   </div>
                   <div className="grid gap-2">
-                    <Label htmlFor="memory-summary">摘要</Label>
+                    <Label htmlFor="memory-summary">{t("摘要", "Summary")}</Label>
                     <textarea
                       id="memory-summary"
                       ref={summaryInputRef}
@@ -698,7 +702,7 @@ export function MemoriesPage() {
                     />
                   </div>
                   <div className="grid gap-2">
-                    <Label htmlFor="memory-recall-when">召回时机</Label>
+                    <Label htmlFor="memory-recall-when">{t("召回时机", "When to recall")}</Label>
                     <textarea
                       id="memory-recall-when"
                       ref={recallWhenInputRef}
@@ -708,7 +712,7 @@ export function MemoriesPage() {
                   </div>
                   <div className="grid gap-2">
                     <div className="flex items-center justify-between gap-2">
-                      <Label htmlFor="memory-keywords">关键词</Label>
+                      <Label htmlFor="memory-keywords">{t("关键词", "Keywords")}</Label>
                       <Button
                         type="button"
                         size="icon"
@@ -736,7 +740,7 @@ export function MemoriesPage() {
                             addKeyword()
                           }
                         }}
-                        placeholder="输入关键词后按 Enter"
+                        placeholder={t("输入关键词后按 Enter", "Enter a keyword and press Enter")}
                       />
                     )}
                     {keywordError && <p className="text-xs text-destructive">{keywordError}</p>}
@@ -756,39 +760,39 @@ export function MemoriesPage() {
                     </div>
                   </div>
                   <div className="flex min-h-0 flex-1 flex-col gap-2">
-                    <Label htmlFor="memory-content">内容</Label>
+                    <Label htmlFor="memory-content">{t("内容", "Content")}</Label>
                     <MemoryContentEditor readOnly={false} value={contentDraft} onChange={setContentDraft} />
                   </div>
                 </>
               ) : (
                 <>
                   <div className="space-y-1">
-                    <p className="text-xs text-muted-foreground">标题</p>
+                    <p className="text-xs text-muted-foreground">{t("标题", "Title")}</p>
                     <p className="text-sm font-medium text-foreground">{selectedMemory.title_norm}</p>
                   </div>
                   <div className="space-y-1">
-                    <p className="text-xs text-muted-foreground">摘要</p>
-                    <p className="whitespace-pre-wrap break-words text-sm leading-6 text-foreground">{selectedMemory.summary || "暂无摘要"}</p>
+                    <p className="text-xs text-muted-foreground">{t("摘要", "Summary")}</p>
+                    <p className="whitespace-pre-wrap break-words text-sm leading-6 text-foreground">{selectedMemory.summary || t("暂无摘要", "No summary")}</p>
                   </div>
                   <div className="space-y-1">
-                    <p className="text-xs text-muted-foreground">召回时机</p>
-                    <p className="whitespace-pre-wrap break-words text-sm leading-6 text-foreground">{selectedMemory.recall_when || "未填写"}</p>
+                    <p className="text-xs text-muted-foreground">{t("召回时机", "When to recall")}</p>
+                    <p className="whitespace-pre-wrap break-words text-sm leading-6 text-foreground">{selectedMemory.recall_when || t("未填写", "Not provided")}</p>
                   </div>
                   <div className="space-y-2">
-                    <p className="text-xs text-muted-foreground">关键词</p>
+                    <p className="text-xs text-muted-foreground">{t("关键词", "Keywords")}</p>
                     <div className="flex min-h-8 flex-wrap gap-2">
                       {(selectedMemory.keywords || []).map((keyword) => (
                         <Badge key={keyword} variant="outline">{keyword}</Badge>
                       ))}
                       {(!selectedMemory.keywords || selectedMemory.keywords.length === 0) && (
-                        <span className="text-sm text-muted-foreground">暂无关键词</span>
+                        <span className="text-sm text-muted-foreground">{t("暂无关键词", "No keywords")}</span>
                       )}
                     </div>
                   </div>
                   <div className="flex min-h-0 flex-1 flex-col gap-2">
-                    <p className="text-xs text-muted-foreground">内容</p>
+                    <p className="text-xs text-muted-foreground">{t("内容", "Content")}</p>
                     <div className="min-h-64 flex-1 overflow-auto rounded-md border bg-muted/20 p-3 text-sm leading-6 text-foreground">
-                      <div className="whitespace-pre-wrap break-words">{selectedMemory.content || "暂无内容"}</div>
+                      <div className="whitespace-pre-wrap break-words">{selectedMemory.content || t("暂无内容", "No content")}</div>
                     </div>
                   </div>
                 </>

@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback } from "react"
+import { useLanguage, type Language, type Translate } from "@/lib/language"
 import { useLocation } from "react-router-dom"
 import { api, ApiError, type ChangeDetail, type ChangeItem, type TrashDetail, type TrashItem } from "@/api/client"
 import { useAuth } from "@/auth/AuthContext"
@@ -7,27 +8,20 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { cn } from "@/lib/utils"
-import { ChevronRight } from "lucide-react"
+import { ChevronRight, ListChecks, Trash2 } from "lucide-react"
 
 type ReviewItem = ChangeItem | TrashItem
 type ReviewDetail = ChangeDetail | TrashDetail
 type ReviewState = Record<string, unknown> | null
 
-const actionLabel: Record<string, string> = {
-  create: "新增",
-  update: "更新",
-  delete: "删除",
-  restore: "恢复",
+function formatDateTime(value: string, language: Language) {
+  return new Date(value).toLocaleString(language)
 }
 
-function formatDateTime(value: string) {
-  return new Date(value).toLocaleString("zh-CN")
-}
-
-function extractFields(state: ReviewState): Record<string, string> {
+function extractFields(state: ReviewState, t: Translate): Record<string, string> {
   if (!state) return {}
   const memory = state.memory
-  if (!memory || typeof memory !== "object") return { "原始数据": JSON.stringify(state, null, 2) }
+  if (!memory || typeof memory !== "object") return { [t("原始数据", "Raw data")]: JSON.stringify(state, null, 2) }
   const fields = memory as Record<string, unknown>
   const text = (key: string) => typeof fields[key] === "string" ? fields[key] as string : ""
   const json = (value: unknown) => JSON.stringify(value, null, 2)
@@ -36,21 +30,21 @@ function extractFields(state: ReviewState): Record<string, string> {
     .filter((v): v is string => typeof v === "string" && v.trim() !== "")
     .join(", ")
   const result: Record<string, string> = {
-    "分类": text("category"),
-    "标题": text("title_norm"),
-    "状态": text("status"),
-    "版本": fields.revision == null ? "" : String(fields.revision),
-    "摘要": text("summary"),
-    "召回时机": text("recall_when"),
-    "关键词": keywords,
-    "内容": text("content"),
+    [t("分类", "Category")]: text("category"),
+    [t("标题", "Title")]: text("title_norm"),
+    [t("状态", "Status")]: text("status"),
+    [t("版本", "Revision")]: fields.revision == null ? "" : String(fields.revision),
+    [t("摘要", "Summary")]: text("summary"),
+    [t("召回时机", "When to recall")]: text("recall_when"),
+    [t("关键词", "Keywords")]: keywords,
+    [t("内容", "Content")]: text("content"),
   }
-  if (Array.isArray(state.relations)) result["关系"] = json(state.relations)
+  if (Array.isArray(state.relations)) result[t("关系", "Links")] = json(state.relations)
 
   const other = Object.fromEntries(
     Object.entries(state).filter(([key]) => !["memory", "keywords", "relations"].includes(key))
   )
-  if (Object.keys(other).length > 0) result["其他数据"] = json(other)
+  if (Object.keys(other).length > 0) result[t("其他数据", "Other data")] = json(other)
 
   return result
 }
@@ -74,8 +68,9 @@ function diffParts(before: string, after: string): {
 }
 
 function FieldDiff({ beforeState, afterState }: { beforeState: ReviewState; afterState: ReviewState }) {
-  const b = extractFields(beforeState)
-  const a = extractFields(afterState)
+  const { t } = useLanguage()
+  const b = extractFields(beforeState, t)
+  const a = extractFields(afterState, t)
   const changed = Object.keys({ ...b, ...a })
     .filter((k) => b[k] !== a[k])
     .map((k) => ({ field: k, before: b[k] ?? "—", after: a[k] ?? "—" }))
@@ -84,12 +79,12 @@ function FieldDiff({ beforeState, afterState }: { beforeState: ReviewState; afte
     <div className="flex flex-1 flex-col min-h-0">
       <div className="flex-1 min-h-0 overflow-auto space-y-2">
         {changed.length === 0 ? (
-          <p className="text-xs text-muted-foreground">无变更</p>
+          <p className="text-xs text-muted-foreground">{t("无变更", "No changes")}</p>
         ) : (
           changed.map((e, i) => {
             /* What：按 memories 编辑框风格排版，Label + 左右双格。 */
             /* Why：短字段单行对比即可，长内容逐行 + 行号 + 字符高亮。 */
-            const isLong = e.field === "内容" || e.before.includes("\n") || e.after.includes("\n")
+            const isLong = e.field === t("内容", "Content") || e.before.includes("\n") || e.after.includes("\n")
             return (
               <div key={i} className="grid gap-2">
                 <div className="text-sm font-semibold">{e.field}</div>
@@ -159,6 +154,13 @@ function FieldLines({ before, after }: { before: string; after: string }) {
 }
 
 export function ChangesPage() {
+  const { language, t } = useLanguage()
+  const actionLabel: Record<string, string> = {
+    create: t("新增", "Create"),
+    update: t("更新", "Update"),
+    delete: t("删除", "Delete"),
+    restore: t("恢复", "Restore"),
+  }
   const { activeProject } = useAuth()
   const location = useLocation()
   const [changes, setChanges] = useState<ReviewItem[]>([])
@@ -179,10 +181,10 @@ export function ChangesPage() {
       setChanges(data)
     } catch (e) {
       setChanges([])
-      setError(e instanceof Error ? e.message : "加载失败")
+      setError(e instanceof Error ? e.message : t("加载失败", "Could not load"))
     }
     setLoading(false)
-  }, [trashOnly])
+  }, [trashOnly, t])
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -204,7 +206,7 @@ export function ChangesPage() {
       setDetail(await (trashOnly ? api.trash.detail(uuid) : api.changes.detail(uuid)))
     } catch (error) {
       setExpandedUuid(null)
-      setError(error instanceof Error ? error.message : "加载详情失败")
+      setError(error instanceof Error ? error.message : t("加载详情失败", "Could not load details"))
     } finally {
       setDetailLoading(false)
     }
@@ -213,7 +215,7 @@ export function ChangesPage() {
   // What：提交审批时携带当前记忆的候选 UUID 和用户指定的替代目标。
   // Why：后端用 UUID 校验预览是否过期，限制本次保存的关系范围。
   const handleAction = async (uuid: string, action: "approve" | "reject") => {
-    if (trashOnly && action === "approve" && !window.confirm("确认永久删除这条记忆？此操作不可恢复。")) return
+    if (trashOnly && action === "approve" && !window.confirm(t("确认永久删除这条记忆？此操作不可恢复。", "Permanently delete this memory? This action is irreversible."))) return
     setActionLoading(true)
     setError("")
     try {
@@ -234,7 +236,7 @@ export function ChangesPage() {
       window.dispatchEvent(new CustomEvent("changes-updated"))
     } catch (e) {
       if (e instanceof ApiError && e.code === "APPROVE_CONFLICT") setExpandedUuid(null)
-      setError(e instanceof Error ? e.message : "操作失败")
+      setError(e instanceof Error ? e.message : t("操作失败", "Operation failed"))
     } finally {
       setActionLoading(false)
     }
@@ -244,10 +246,10 @@ export function ChangesPage() {
   const isThisDetail = detail?.memory_uuid === expandedUuid
 
   return (
-    <div className="mx-auto max-w-6xl p-4 sm:p-6">
-      <div className="flex items-center justify-between mb-4">
-        <h1 className="text-xl font-semibold text-foreground">{trashOnly ? "回收站" : "待确认"}</h1>
-        <Button variant="outline" size="sm" onClick={fetchChanges} disabled={loading}>刷新</Button>
+    <div className="workspace-page">
+      <div className="workspace-page-heading">
+        <h1>{trashOnly ? t("回收站", "Trash") : t("待确认", "Pending review")}</h1>
+        <Button variant="outline" size="sm" onClick={fetchChanges} disabled={loading}>{t("刷新", "Refresh")}</Button>
       </div>
       {loading ? (
         <div className="flex flex-col gap-3">
@@ -256,10 +258,13 @@ export function ChangesPage() {
       ) : error ? (
         <div className="text-center py-12">
           <p className="text-destructive mb-3">{error}</p>
-          <Button variant="outline" size="sm" onClick={fetchChanges}>重试</Button>
+          <Button variant="outline" size="sm" onClick={fetchChanges}>{t("重试", "Retry")}</Button>
         </div>
       ) : visibleChanges.length === 0 ? (
-        <p className="text-muted-foreground text-center py-12">{trashOnly ? "没有待处理的删除" : "没有待确认的变更"}</p>
+        <div className="workspace-empty">
+          {trashOnly ? <Trash2 aria-hidden="true" /> : <ListChecks aria-hidden="true" />}
+          <p>{trashOnly ? t("没有待处理的删除", "No memories in trash") : t("没有待确认的变更", "No changes awaiting review")}</p>
+        </div>
       ) : (
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
           {visibleChanges.map((c) => {
@@ -268,7 +273,7 @@ export function ChangesPage() {
               <div
                 key={c.memory_uuid}
                 className={cn(
-                  "flex min-h-40 min-w-0 flex-col rounded-md border bg-card shadow-sm transition-[background-color,border-color,box-shadow] hover:border-primary/30 hover:shadow-md",
+                  "workspace-content-card flex min-h-40 min-w-0 flex-col border bg-card transition-[background-color,border-color,box-shadow] hover:border-primary/30 hover:shadow-md",
                   isExpanded && "border-primary/70 bg-accent/20 shadow-md ring-1 ring-primary/15"
                 )}
               >
@@ -280,14 +285,14 @@ export function ChangesPage() {
                     <span className="min-w-0 flex-1 truncate text-sm font-semibold leading-5 text-foreground">{c.title_norm}</span>
                     <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px]">{actionLabel[c.action] || c.action}</Badge>
                   </div>
-                  <p className="line-clamp-3 min-h-[3.75rem] border-l-2 border-border pl-2 text-xs leading-5 text-muted-foreground">{c.summary || "未填写摘要"}</p>
+                  <p className="line-clamp-3 min-h-[3.75rem] border-l-2 border-border pl-2 text-xs leading-5 text-muted-foreground">{c.summary || t("未填写摘要", "No summary")}</p>
                   {trashOnly && "trashed_at" in c && (
                     <p className="text-xs text-muted-foreground">
-                      进入回收站 {formatDateTime(c.trashed_at)} · 预计永久删除 {formatDateTime(c.expires_at)}
+                      {t("进入回收站", "Moved to trash")} {formatDateTime(c.trashed_at, language)} {t("· 预计永久删除", "· Scheduled permanent deletion")} {formatDateTime(c.expires_at, language)}
                     </p>
                   )}
                   <div className="mt-auto flex items-center justify-between gap-2 rounded-md border bg-muted/20 px-2 py-1.5 text-[11px] text-muted-foreground">
-                    <span>创建 {new Date(c.created_at).toLocaleDateString("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit" })}</span>
+                    <span>{t("创建", "Created")} {new Date(c.created_at).toLocaleDateString(language, { year: "numeric", month: "2-digit", day: "2-digit" })}</span>
                     <ChevronRight className="h-3.5 w-3.5 shrink-0" />
                   </div>
                 </div>
@@ -300,14 +305,14 @@ export function ChangesPage() {
         <>
           <button
             type="button"
-            aria-label="关闭变更详情"
+            aria-label={t("关闭变更详情", "Close change details")}
             className="fixed inset-0 z-30 cursor-default bg-black/5"
             onClick={() => { setExpandedUuid(null); setDetail(null) }}
           />
           <aside className="fixed inset-y-0 right-0 z-40 w-full max-w-3xl border-l bg-background shadow-xl sm:w-[720px]">
             <button
               type="button"
-              aria-label="收回变更详情"
+              aria-label={t("收回变更详情", "Dismiss change details")}
               className="absolute left-2 top-1/2 z-10 flex h-11 w-8 -translate-y-1/2 items-center justify-center rounded-md border bg-background text-muted-foreground shadow-sm hover:bg-accent sm:left-0 sm:-translate-x-full sm:rounded-l-md"
               onClick={() => { setExpandedUuid(null); setDetail(null) }}
             >
@@ -327,32 +332,32 @@ export function ChangesPage() {
                   </div>
                   {trashOnly && "trashed_at" in detail && (
                     <div className="rounded-md border bg-muted/30 p-3 space-y-1 text-xs text-muted-foreground">
-                      <div>进入回收站：{formatDateTime(detail.trashed_at)}</div>
-                      <div>预计永久删除：{formatDateTime(detail.expires_at)}</div>
+                      <div>{t("进入回收站：", "Moved to trash:")} {formatDateTime(detail.trashed_at, language)}</div>
+                      <div>{t("预计永久删除：", "Scheduled permanent deletion:")} {formatDateTime(detail.expires_at, language)}</div>
                     </div>
                   )}
                   <FieldDiff beforeState={detail.before_state} afterState={detail.after_state} />
                   {detail.relation_candidates && (
                     <section className="space-y-3 rounded-md border p-3 text-sm">
                       <label className="block space-y-1">
-                        <span>替代旧记忆（可选）</span>
-                        <Input value={previousUuid} onChange={(event) => setPreviousUuid(event.target.value)} placeholder="旧记忆 UUID" />
+                        <span>{t("替代旧记忆（可选）", "Replace an older memory (optional)")}</span>
+                        <Input value={previousUuid} onChange={(event) => setPreviousUuid(event.target.value)} placeholder={t("旧记忆 UUID", "Previous memory UUID")} />
                       </label>
-                      <h3 className="font-medium">批准时添加的相关记忆</h3>
-                      {detail.relation_candidates.length === 0 && <p className="text-muted-foreground">没有共同关键词候选</p>}
+                      <h3 className="font-medium">{t("批准时添加的相关记忆", "Links to add on approval")}</h3>
+                      {detail.relation_candidates.length === 0 && <p className="text-muted-foreground">{t("没有共同关键词候选", "No suggestions with shared keywords")}</p>}
                       <ul className="space-y-2">
                         {detail.relation_candidates.map(({ candidate }) => (
                           <li key={candidate.memory_uuid}>
                             <div>{candidate.title_norm}</div>
-                            <div className="text-xs text-muted-foreground">共同关键词：{candidate.common_keywords.join("、")}</div>
+                            <div className="text-xs text-muted-foreground">{t("共同关键词：", "Shared keywords:")}{candidate.common_keywords.join("、")}</div>
                           </li>
                         ))}
                       </ul>
                     </section>
                   )}
                   <div className="flex gap-2 pt-2">
-                    <Button variant="outline" size="sm" className="flex-1" onClick={() => handleAction(detail.memory_uuid, "reject")} disabled={actionLoading}>{trashOnly ? "恢复" : "拒绝"}</Button>
-                    <Button variant={trashOnly ? "destructive" : "default"} size="sm" className="flex-1" onClick={() => handleAction(detail.memory_uuid, "approve")} disabled={actionLoading}>{trashOnly ? "确认删除" : "批准"}</Button>
+                    <Button variant="outline" size="sm" className="flex-1" onClick={() => handleAction(detail.memory_uuid, "reject")} disabled={actionLoading}>{trashOnly ? "恢复" : t("拒绝", "Reject")}</Button>
+                    <Button variant={trashOnly ? "destructive" : "default"} size="sm" className="flex-1" onClick={() => handleAction(detail.memory_uuid, "approve")} disabled={actionLoading}>{trashOnly ? t("确认删除", "Confirm deletion") : t("批准", "Approve")}</Button>
                   </div>
                 </>
               )}

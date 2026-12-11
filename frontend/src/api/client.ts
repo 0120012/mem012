@@ -239,7 +239,7 @@ export const api = {
     list: () => request<ProjectInfo[]>("/projects"),
   },
   memories: {
-    list: (params?: MemoryListParams) => {
+    list: (params?: MemoryListParams, signal?: AbortSignal) => {
       const query = new URLSearchParams()
       if (params?.limit !== undefined) query.set("limit", String(params.limit))
       if (params?.offset !== undefined) query.set("offset", String(params.offset))
@@ -249,7 +249,7 @@ export const api = {
       if (params?.dateFrom) query.set("date_from", params.dateFrom)
       if (params?.dateTo) query.set("date_to", params.dateTo)
       const suffix = query.toString() ? `?${query.toString()}` : ""
-      return request<MemoryItem[]>(`/memories${suffix}`)
+      return request<MemoryItem[]>(`/memories${suffix}`, { signal })
     },
     categoryKeywords: (category: string) => request<string[]>(`/memories/categories/${encodeURIComponent(category)}/keywords`),
     create: (body: MemoryCreateInput) =>

@@ -4,8 +4,8 @@ import { api, setProjectHeader, ApiError, type ProjectInfo } from "@/api/client"
 import { AuthContext, type AuthState } from "@/auth/AuthContext"
 
 const ACTIVE_PROJECT_KEY = "mem_active_project"
-const PROJECT_ROUTE_RE = /^\/([^/]+)\/(memories|changes|graph)(\/.*)?$/
-const LEGACY_PROJECT_ROUTE_RE = /^\/(memories|changes|graph)(\/.*)?$/
+const PROJECT_ROUTE_RE = /^\/([^/]+)\/(dashboard|memories|changes|graph)(\/.*)?$/
+const LEGACY_PROJECT_ROUTE_RE = /^\/(dashboard|memories|changes|graph)(\/.*)?$/
 
 function projectIdFromPath(pathname: string) {
   const match = pathname.match(PROJECT_ROUTE_RE)

@@ -1,0 +1,125 @@
+/* 为星空、星域、轨道和行星添加装饰动画。 */
+/* 动画只改变装饰层的变换和透明度，以保留图谱布局、连线与点击位置。 */
+.graph-motion {
+  --graph-play-state: running;
+}
+
+.graph-motion[data-paused="true"] {
+  --graph-play-state: paused;
+}
+
+.graph-drifting-stars {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.graph-drifting-stars::before,
+.graph-drifting-stars::after {
+  position: absolute;
+  inset: -100px;
+  content: "";
+}
+
+.graph-drifting-stars::before {
+  background:
+    radial-gradient(circle at 21px 59px, #d9e6ffad 0.7px, transparent 1.5px) 0 0 / 149px 181px,
+    radial-gradient(circle at 98px 44px, #c5d3f268 1px, transparent 2px) 15px 31px / 227px 163px,
+    radial-gradient(circle at 77px 107px, #ffe7c560 0.8px, transparent 1.5px) 0 0 / 193px 251px;
+  animation: graph-star-drift 38s ease-in-out infinite alternate;
+}
+
+.graph-drifting-stars::after {
+  background:
+    radial-gradient(ellipse at 35% 46%, #3a3f733d, transparent 45%),
+    radial-gradient(ellipse at 70% 70%, #59365c30, transparent 39%);
+  animation: graph-nebula-drift 30s ease-in-out infinite alternate;
+}
+
+.graph-motion .graph-galaxy::before {
+  position: absolute;
+  inset: 1px;
+  border-radius: 50%;
+  background: conic-gradient(from 20deg, transparent, #a5b9ed37 18%, transparent 39%, transparent 52%, #d6c6f528 70%, transparent 93%);
+  mask-image: radial-gradient(ellipse at center, transparent 8%, black 46%, transparent 73%);
+  content: "";
+  animation: graph-spin 58s linear infinite;
+}
+
+.graph-motion .graph-galaxy:nth-child(even)::before {
+  animation-direction: reverse;
+  animation-delay: -20s;
+}
+
+.graph-motion .graph-orbit::after {
+  position: absolute;
+  inset: -7px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 50% 7px, #fff 0 4px, #d4deffad 6px, #bacbff54 10px, transparent 15px);
+  content: "";
+  animation: graph-spin 17s linear -5s infinite;
+}
+
+.graph-motion .graph-orbit:nth-of-type(2n)::after {
+  animation-duration: 24s;
+  animation-direction: reverse;
+  animation-delay: -13s;
+}
+
+.graph-motion .graph-orbit:nth-of-type(3n)::after {
+  animation-duration: 34s;
+  animation-delay: -21s;
+}
+
+.graph-motion .graph-planet {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+}
+
+.graph-motion .graph-planet::before {
+  position: absolute;
+  inset: -25% -50%;
+  background: repeating-linear-gradient(115deg, transparent 0 11%, #e1ebff50 16%, transparent 27%, #09092b50 34%, transparent 50%);
+  content: "";
+  animation: graph-planet-turn 8s ease-in-out infinite alternate;
+}
+
+.graph-motion .graph-planet::after {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(circle at 27% 23%, #fff8, transparent 55%), linear-gradient(145deg, transparent 44%, #0707168c);
+  content: "";
+}
+
+.graph-motion :is(.graph-drifting-stars, .graph-galaxy, .graph-planet)::before,
+.graph-motion :is(.graph-drifting-stars, .graph-orbit)::after {
+  animation-play-state: var(--graph-play-state);
+}
+
+@keyframes graph-star-drift {
+  from { transform: translate3d(-48px, 24px, 0); opacity: 0.5; }
+  to { transform: translate3d(48px, -24px, 0); opacity: 0.95; }
+}
+
+@keyframes graph-nebula-drift {
+  from { transform: translate3d(-35px, -24px, 0) scale(1); opacity: 0.6; }
+  to { transform: translate3d(35px, 24px, 0) scale(1.08); opacity: 0.95; }
+}
+
+@keyframes graph-spin {
+  to { rotate: 1turn; }
+}
+
+@keyframes graph-planet-turn {
+  from { transform: translateX(-19%); opacity: 0.48; }
+  to { transform: translateX(19%); opacity: 0.88; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .graph-motion :is(.graph-drifting-stars, .graph-galaxy, .graph-planet)::before,
+  .graph-motion :is(.graph-drifting-stars, .graph-orbit)::after {
+    animation: none;
+  }
+}
