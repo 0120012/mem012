@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react"
 import { Link } from "react-router-dom"
-import { Activity, ArrowRight, ArrowUpRight, Clock3, Folder, GitBranch, Layers3, LibraryBig, type LucideIcon } from "lucide-react"
+import { Activity, ArrowRight, ArrowUpRight, Clock3, Folder, GitBranch, LibraryBig, type LucideIcon } from "lucide-react"
 import { api, type ProjectInfo } from "@/api/client"
 import { useAuth } from "@/auth/AuthContext"
 import { Card } from "@/components/ui/card"
@@ -50,10 +50,6 @@ function ProjectDashboard({ project }: { project: ProjectInfo }) {
       <Card className="workspace-hero relative isolate flex min-h-[214px] items-center overflow-hidden rounded-2xl p-6 shadow-none sm:p-8 lg:min-h-[236px] lg:p-10">
         <MemoryArtwork />
         <div className="relative z-10 min-w-0">
-          <div className="mb-4 inline-flex max-w-full items-center gap-2 rounded-full border border-white/15 bg-black/30 px-2.5 py-1 text-xs text-neutral-300">
-            <Layers3 className="size-3.5 shrink-0" aria-hidden="true" />
-            <span className="max-w-56 truncate">{project.display_name}</span>
-          </div>
           <h1 className="text-[clamp(2rem,5vw,3.375rem)] leading-[1.08] font-semibold tracking-[-0.06em]">{t("记忆概览", "Memory overview")}</h1>
           <div className="mt-6 flex flex-wrap items-center gap-2.5">
             <Button asChild className="bg-neutral-100 text-neutral-950 hover:bg-neutral-300">
