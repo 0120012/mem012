@@ -41,16 +41,16 @@ export function MemoryActivityCalendar({ today, counts }: { today: Date; counts:
           <span className="row-start-4">{t("三", "Wed")}</span>
           <span className="row-start-6">{t("五", "Fri")}</span>
         </div>
-        <div className="flex min-w-0 flex-row-reverse overflow-x-auto px-1 pb-2 [scrollbar-color:var(--muted-foreground)_transparent] [scrollbar-width:thin]">
-          <div className="shrink-0">
-            <div className="grid h-6 auto-cols-[11px] grid-flow-col gap-[3px] text-xs text-muted-foreground" aria-hidden="true">
+        <div className="min-w-0 flex-1 overflow-x-auto px-1 pb-2 [scrollbar-color:var(--muted-foreground)_transparent] [scrollbar-width:thin]">
+          <div className="min-w-[740px] w-full">
+            <div className="grid h-6 gap-[3px] text-xs text-muted-foreground" aria-hidden="true" style={{ gridTemplateColumns: `repeat(${weeks}, minmax(0, 1fr))` }}>
               {days.map(({ date }, index) => date.getDate() === 1 && (
                 <span key={index} className="whitespace-nowrap" style={{ gridColumn: Math.min(Math.floor((index + padding) / 7) + 1, weeks - 2) }}>
                   {monthLabel.format(date)}
                 </span>
               ))}
             </div>
-            <div className="grid auto-cols-[11px] grid-flow-col grid-rows-[repeat(7,11px)] gap-[3px]">
+            <div className="grid grid-rows-[repeat(7,minmax(0,1fr))] gap-[3px]" style={{ gridTemplateColumns: `repeat(${weeks}, minmax(0, 1fr))`, aspectRatio: `${weeks} / 7` }}>
               {days.map(({ level, label }, index) => (
                 <button
                   key={index}
