@@ -13,7 +13,7 @@ pub(crate) fn print_agent_help(
                     "name": "mem012-memory-skill"
                 },
                 "categories": {
-                    "cateory_list": config.category_index_list()
+                    "category_list": config.category_index_list()
                 },
                 "failure_instruction": "任一 mem012 命令失败后，禁止猜测或重复尝试其他 mem012/file/strings/grep 探测命令；立即停止，并向用户报告失败命令、退出码和错误输出。"
             },
