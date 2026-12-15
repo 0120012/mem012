@@ -1,15 +1,13 @@
 ---
 name: mem012-memory-skill
-description: Use when creating, backing up, importing, searching, deleting, reading hashes, or updating mem012 memories through the CLI. This skill gives exact mem012 commands and JSON request shapes for backup_memory, import_memory, create_memory, search_memory, delete_memory, read_memory_hash, and update_memory_* tools.
+description: Manage mem012 memories through the CLI with exact commands and JSON request formats.
 ---
 
 # Mem012 CLI SKILL
 
 ## 执行门禁
 - 新 profile 必须先由 `mem012 --create_profile {profile}` 创建；日常 `init` 和 `--args` 不执行 DDL。
-- `mem012 init` 只读取初始化记忆，直接读取输出内容；`mem012 --args` 工具调用必须按 JSON 判断结果。
 - 工具调用成功条件：命令退出码为 0，且 JSON 中 `state == "success"`、`error == null`。否则一律视为失败。
-- 任一步失败，立即停止并报告用户；禁止继续执行后续写操作，禁止伪造成功结果。
 - 写操作必须单步执行；一次命令只能包含一个 `create_memory`、`import_memory`、`delete_memory` 或 `update_memory_*` 工具。
 - `delete_memory` 前：`read_memory` 确认目标，`read_memory_hash` 取 `revision`。
 - `update_memory_*` 前：`read_memory_hash` 取同一次 `revision + hash`。
@@ -75,11 +73,6 @@ mem012 --profile {profile} --args '{"tool":"search_memory","params":{"query":"�
 - `filters` 可省略或为空数组，默认五个字段；不能为 null。`limit` 可省略或为 null，否则必须是正整数，超过后端上限按上限返回。
 - 关键词路以不区分大小写的子串匹配要求全部 include 命中，exclude 任一命中即排除；关键词可以分散在选定字段中。
 - 不提供 `any` 或 `exact` 参数；未知字段、非法类型和空白关键词在检索及模型调用前拒绝。
-- 两路独立并行召回后按 `memory_uuid` 去重，再统一进入 rerank；只有合并后至少两条候选时才调用 rerank，零条或单条直接返回。
-- rerank 使用选定字段的完整原文；长文按冻结 tokenizer 切成 query/document pair 不超过 `8192` token 的重叠块，每批最多 `40` 块、累计 pair token 不超过 `32768`。每条记忆取最高块分数，再过滤、排序并应用最终 `limit`；块数不占用结果名额。
-- 任一 rerank 批次请求失败、评分缺失/重复/越界/非有限，或 query 耗尽预算时，整次 rerank 回退，不用截断证据或部分评分冒充成功。
-- 搜索响应不含 `data.strategy`、`embedding_fallback` 或 `rerank`。`state=success,error=null` 为正常结果；`error` 非 null 表示单路召回失败或 rerank 回退，错误码按关键词、向量、rerank 顺序排列。两路召回都失败时返回 `state=error`。
-- rerank 回退仍返回两路合并候选，按关键词第 1 条、向量第 1 条交替取值，跳过重复 UUID，最后应用 `limit`；回退结果不代表已确认相关性，不能直接执行后续写操作。
 
 ## delete_memory -- 删除记忆
 
