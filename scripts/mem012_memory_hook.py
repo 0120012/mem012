@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# What：按会话统计用户提交，并在每三次时注入记忆检查提醒。
+# What：按会话统计用户提交，并在每十次时注入记忆检查提醒。
 # Why：计数保持确定性，记忆筛选仍按 mem012 规则由模型执行。
 import fcntl
 import hashlib
@@ -26,7 +26,7 @@ def handle_stop(event, state_dir, key):
         pending_path.unlink()
     reason = (
         f"请完成本会话第 {pending['count']} 条用户消息触发的 mem012 记忆复核："
-        "检查最近 3 条用户消息及其上下文，筛选已确认、会影响未来行为且现有记忆未准确覆盖的信息。"
+        "检查最近 10 条用户消息及其上下文，筛选已确认、会影响未来行为且现有记忆未准确覆盖的信息。"
         "按 mem012-memory-skill 先 search_memory，再 read_memory 核对；优先更新已有记忆，必要时创建。"
         "不要保存猜测、临时进度、仓库或文档可查信息、敏感内容。"
         "任何命令失败就停止本次记忆操作并说明；完成后简短汇报结果，无候选时说明无新增。"
@@ -63,7 +63,7 @@ def main():
         state.truncate()
         state.write(str(count))
         state.flush()
-        if count % 3 == 0:
+        if count % 10 == 0:
             # What：保存本次待复核的消息计数与轮次。
             # Why：让 Stop 在任务结束时接续复核，并与计数共用锁避免状态竞争。
             pending = {
@@ -73,9 +73,9 @@ def main():
             (state_dir / f"{key}.pending").write_text(
                 json.dumps(pending), encoding="utf-8"
             )
-    if count % 3 == 0:
+    if count % 10 == 0:
         prompt = (
-            f"tip（本会话第 {count} 条用户消息）：检查最近 3 条用户消息及其上下文，筛选已确认、会影响未来行为且现有记忆未准确覆盖的信息。按 mem012-memory-skill 使用 mem012 记忆系统，先 search_memory，再 read_memory 核对；优先更新已有记忆，必要时创建。不要保存猜测、临时进度、仓库或文档可查信息、敏感内容；任何命令失败就停止并说明。回复中简短汇报结果；无候选时说明无新增，并提醒用户可补充希望长期记录的内容。若当前仍在执行任务，本次可延后，不要中断任务；任务完成后，在最终回复前再复核并按需记录。"
+            f"tip（本会话第 {count} 条用户消息）：检查最近 10 条用户消息及其上下文，筛选已确认、会影响未来行为且现有记忆未准确覆盖的信息。按 mem012-memory-skill 使用 mem012 记忆系统，先 search_memory，再 read_memory 核对；优先更新已有记忆，必要时创建。不要保存猜测、临时进度、仓库或文档可查信息、敏感内容；任何命令失败就停止并说明。回复中简短汇报结果；无候选时说明无新增，并提醒用户可补充希望长期记录的内容。若当前仍在执行任务，本次可延后，不要中断任务；任务完成后，在最终回复前再复核并按需记录。"
         )
         print(
             json.dumps(
