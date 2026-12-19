@@ -32,9 +32,9 @@
 
 ## 可复核材料
 
-- profiles_online_maintenance.sql：单库在线维护语句。
-- profiles_index_rollback.sql：原三个工作态索引的重建定义。
-- profiles_psql_preflight.sql / profiles_psql_verify.sql：VPS psql 同会话前后校验；先在 riko 上仅执行校验语句验证通过，再执行完整维护。
+- 临时 SQL 已在维护完成后清理，维护结果和核验记录保留。
+- 单库维护、索引重建及 VPS 会话校验材料保存在 Git 提交 `8a47344`，需要时可从该历史版本恢复。
+- VPS 会话校验先在 riko 上单独验证通过，再执行完整维护。
 - 直连六库额外核对保留索引的定义、有效/就绪状态和维护权限，前后符合预期。
 - 本轮未修改 Rust 源码；独立提交本轮维护材料，既有 P2 主线代码保持未提交状态。
 
