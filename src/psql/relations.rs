@@ -195,6 +195,33 @@ pub(crate) async fn insert_approved_supersedes(
     Ok(inserted.rows_affected() == 1)
 }
 
+const MEMORY_READ_SQL: &str = r#"
+SELECT CASE
+    WHEN u.status = 'trashed' THEN jsonb_build_object(
+        'memory', jsonb_build_object('status', u.status)
+    )
+    ELSE jsonb_build_object(
+        'memory', jsonb_build_object(
+            'uuid', u.uuid::text,
+            'category', u.category,
+            'title_norm', u.title_norm,
+            'content', u.content,
+            'summary', u.summary,
+            'revision', u.revision,
+            'status', u.status,
+            'recall_when', u.recall_when,
+            'trashed_at', u.trashed_at
+        ),
+        'keywords', COALESCE((
+            SELECT jsonb_agg(jsonb_build_object('keyword_norm', keyword_norm, 'weight', weight) ORDER BY keyword_norm)
+            FROM memory_keywords WHERE memory_uuid = u.uuid
+        ), '[]'::jsonb)
+    )
+END::text
+FROM memory_units u
+WHERE u.uuid = $1::uuid
+"#;
+
 const MEMORY_STATE_SQL: &str = r#"
 SELECT jsonb_build_object(
     'memory', jsonb_build_object(
@@ -387,6 +414,19 @@ FROM candidates JOIN locked_targets USING (uuid)
 WHERE EXISTS (SELECT 1 FROM memory_units WHERE uuid = $1::uuid AND status = 'active')
 ON CONFLICT (from_memory_uuid, to_memory_uuid, relation_type) DO NOTHING
 "#);
+
+pub(crate) async fn read_memory_snapshot(
+    connection: &mut sqlx::PgConnection,
+    memory_uuid: &str,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    // What：读取 read_memory 所需的记忆主体与关键词快照，对 trashed 仅返回状态标记。
+    // Why：read_memory 不输出 relations 且会拒绝 trashed，避免无意义扫描关系表和传输已删正文。
+    sqlx::query_scalar::<_, String>(MEMORY_READ_SQL)
+        .bind(memory_uuid)
+        .fetch_optional(connection)
+        .await?
+        .ok_or_else(|| std::io::Error::other("memory not found").into())
+}
 
 pub(crate) async fn memory_state(
     connection: &mut sqlx::PgConnection,

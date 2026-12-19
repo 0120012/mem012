@@ -29,7 +29,7 @@ pub(crate) use profile::{
     ensure_shared_profile_schema, ensure_shared_profile_target, initialize_profile_database_schema,
     validate_target_database_name,
 };
-pub(crate) use relations::memory_state;
+pub(crate) use relations::{memory_state, read_memory_snapshot};
 pub use relations::{
     RelationCreate, RelationUpdate, add_memory_relation, delete_memory_relation,
     list_memory_graph_overview, list_memory_neighbors, list_relation_inventory, suggest_memory_relations,
