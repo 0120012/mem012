@@ -80,11 +80,12 @@ async fn load_memory_state(
     context: &super::ToolContext<'_>,
     memory_uuid: &str,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
-    let mut tx = context.profile_pool.begin().await?;
-    let state_text = crate::psql::memory_state(&mut tx, memory_uuid)
+    // What：直接获取池连接读取工作态，不创建显式事务。
+    // Why：单条 SELECT 已提供一致快照，省去 BEGIN 和 COMMIT 的两次往返。
+    let mut connection = context.profile_pool.acquire().await?;
+    let state_text = crate::psql::memory_state(&mut connection, memory_uuid)
         .await
         .map_err(|error| std::io::Error::other(error.to_string()))?;
-    tx.commit().await?;
     Ok(serde_json::from_str::<serde_json::Value>(&state_text)?)
 }
 

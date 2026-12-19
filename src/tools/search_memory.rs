@@ -51,6 +51,7 @@ struct SearchCandidate {
     content_preview: Option<String>,
     matched_fields: Vec<String>,
     score: f32,
+    updated_at: String,
     vector_range: Vec<(usize, usize)>,
 }
 
@@ -267,9 +268,9 @@ async fn search_literal_candidates(
     plan: &SearchPlan,
 ) -> ToolResult<SearchOutcome> {
     // What：从 memory_search_index 做第一段字面候选召回。
-    // Why：搜索必须消费派生投影表，避免运行时重复 join 工作态表和关键词表。
+    // Why：正文和关键词仍消费派生投影，工作态只补齐更新时间与可见性。
     let field_enabled = |name: &str| plan.fields.iter().any(|field| field == name);
-    let rows = sqlx::query_as::<_, (String, String, String, String, Option<String>, Vec<String>, f32)>(
+    let rows = sqlx::query_as::<_, (String, String, String, String, Option<String>, Vec<String>, f32, String)>(
         r#"
         WITH scoped AS (
             SELECT *,
@@ -283,7 +284,7 @@ async fn search_literal_candidates(
             FROM memory_search_index
             WHERE status IN ('active', 'pending')
         )
-        SELECT memory_uuid::text, title_text, status, summary_text,
+        SELECT memory_uuid::text, title_text, scoped.status, summary_text,
             CASE WHEN $11 AND $5 AND (content_text % $1 OR strpos(lower(content_text), lower($1)) > 0
                     OR EXISTS (SELECT 1 FROM regexp_split_to_table($1, '\s+') AS query_terms(term) WHERE strpos(lower(content_text), lower(term)) > 0))
                 THEN left(content_text, 120)
@@ -305,8 +306,8 @@ async fn search_literal_candidates(
                 CASE WHEN $4 THEN similarity(keywords_text, $1) ELSE 0 END,
                 CASE WHEN $5 THEN similarity(content_text, $1) ELSE 0 END,
                 CASE WHEN $6 THEN similarity(recall_when_text, $1) ELSE 0 END
-            ) AS score
-        FROM scoped
+            ) AS score, u.updated_at::text AS updated_at
+        FROM scoped JOIN memory_units u ON u.uuid = scoped.memory_uuid AND u.status IN ('active', 'pending')
         WHERE NOT EXISTS (SELECT 1 FROM unnest($7::text[]) AS terms(term) WHERE NOT (
                 ($2 AND strpos(lower(title_text), lower(term)) > 0)
                 OR ($3 AND strpos(lower(summary_text), lower(term)) > 0)
@@ -351,6 +352,7 @@ async fn search_literal_candidates(
                     content_preview,
                     matched_fields,
                     score,
+                    updated_at,
                 )| {
                     SearchCandidate {
                         memory_uuid,
@@ -360,6 +362,7 @@ async fn search_literal_candidates(
                         content_preview,
                         matched_fields,
                         score,
+                        updated_at,
                         vector_range: Vec::new(),
                     }
                 },
@@ -408,19 +411,20 @@ async fn search_embedding_fallback(
     if current_oid != table_oid {
         return Err("查询向量生成期间索引已切换，请重试查询".into());
     }
-    let rows = sqlx::query_as::<_, (String, String, String, String, Option<String>, Vec<String>, f32)>(
+    let rows = sqlx::query_as::<_, (String, String, String, String, Option<String>, Vec<String>, f32, String)>(
         r#"
         WITH scoped AS MATERIALIZED (
-            SELECT e.memory_uuid, (e.embedding <=> $1::vector) AS distance
+            SELECT e.memory_uuid, u.updated_at, (e.embedding <=> $1::vector) AS distance
             FROM memory_embeddings e
             JOIN memory_units u ON u.uuid = e.memory_uuid AND u.revision = e.source_revision
             WHERE e.embedding_model = $2 AND e.embedding_dimension = $3
+                AND u.status IN ('active', 'pending')
                 AND (e.embedding <=> $1::vector) <= $5
         )
         SELECT memory_uuid::text, title_text, status, summary_text,
-            NULL::text AS content_preview, ARRAY[]::text[] AS matched_fields, (1 - distance)::real AS score
+            NULL::text AS content_preview, ARRAY[]::text[] AS matched_fields, (1 - distance)::real AS score, memories.updated_at::text
         FROM (
-            SELECT memory_uuid, min(distance) AS distance FROM scoped GROUP BY memory_uuid
+            SELECT memory_uuid, min(distance) AS distance, max(updated_at) AS updated_at FROM scoped GROUP BY memory_uuid
         ) memories
         JOIN memory_search_index USING (memory_uuid)
         WHERE status IN ('active', 'pending')
@@ -450,6 +454,7 @@ async fn search_embedding_fallback(
                     content_preview,
                     matched_fields,
                     score,
+                    updated_at,
                 )| {
                     SearchCandidate {
                         memory_uuid,
@@ -459,6 +464,7 @@ async fn search_embedding_fallback(
                         content_preview,
                         matched_fields,
                         score,
+                        updated_at,
                         vector_range: Vec::new(),
                     }
                 },
@@ -532,8 +538,8 @@ async fn print_search_response(
     context: &super::ToolContext<'_>,
     outcome: SearchOutcome,
 ) -> ToolResult<()> {
-    // What：补齐最终候选的更新时间并输出搜索响应。
-    // Why：两路召回复用同一次工作态查询，只读取最终返回的候选。
+    // What：直接输出两路召回携带的候选字段。
+    // Why：以召回时的可见状态为准，避免输出阶段额外查询工作态。
     let rerank = outcome.rerank;
     let failed = outcome.errors.contains(&"keyword_recall_failed")
         && outcome.errors.contains(&"vector_recall_failed");
@@ -542,34 +548,16 @@ async fn print_search_response(
         [code] => serde_json::json!(code),
         codes => serde_json::json!(codes),
     };
-    let mut updated_at_by_uuid = std::collections::HashMap::new();
-    if !outcome.results.is_empty() {
-        let uuids: Vec<_> = outcome
-            .results
-            .iter()
-            .map(|candidate| candidate.memory_uuid.as_str())
-            .collect();
-        let rows = sqlx::query_as::<_, (String, String)>(
-            "SELECT uuid::text, updated_at::text FROM memory_units
-             WHERE uuid = ANY($1::text[]::uuid[]) AND status IN ('active', 'pending')",
-        )
-        .bind(&uuids)
-        .fetch_all(context.profile_pool)
-        .await?;
-        updated_at_by_uuid.extend(rows);
-    }
     let results = outcome
         .results
         .into_iter()
-        .filter_map(|candidate| {
-            // 召回后被并发删除的记忆不再是可返回的候选。
-            let updated_at = updated_at_by_uuid.get(&candidate.memory_uuid)?;
+        .map(|candidate| {
             let mut result = serde_json::json!({
                 "memory_uuid": candidate.memory_uuid,
                 "title_norm": candidate.title_norm,
                 "status": candidate.status,
                 "summary": candidate.summary,
-                "updated_at": updated_at,
+                "updated_at": candidate.updated_at,
                 "matched_fields": candidate.matched_fields
             });
             if let Some(content_preview) = candidate.content_preview {
@@ -578,7 +566,7 @@ async fn print_search_response(
             if rerank {
                 result["score"] = serde_json::json!(candidate.score);
             }
-            Some(result)
+            result
         })
         .collect::<Vec<_>>();
     let count = results.len();
@@ -691,6 +679,7 @@ mod tests {
             content_preview: None,
             matched_fields: Vec::new(),
             score: 0.0,
+            updated_at: String::new(),
             vector_range: Vec::new(),
         }
     }

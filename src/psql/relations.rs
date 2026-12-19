@@ -389,12 +389,14 @@ ON CONFLICT (from_memory_uuid, to_memory_uuid, relation_type) DO NOTHING
 "#);
 
 pub(crate) async fn memory_state(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    connection: &mut sqlx::PgConnection,
     memory_uuid: &str,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    // What：通过连接读取一条记忆的完整工作态快照。
+    // Why：事务与池连接均可复用此查询，单条只读操作无需额外开启事务。
     sqlx::query_scalar::<_, String>(MEMORY_STATE_SQL)
         .bind(memory_uuid)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(connection)
         .await?
         .ok_or_else(|| std::io::Error::other("memory not found").into())
 }

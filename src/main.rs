@@ -6,6 +6,8 @@ mod psql;
 mod server;
 pub(crate) mod tools;
 
+use std::time::Duration;
+
 const PROFILE_NAME_MAX_LEN: usize = 30;
 
 struct CliArgs {
@@ -71,10 +73,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let database_url = config
         .database_url(profile.as_str())
         .ok_or("未找到指定 profile")?;
-    // Why：main 持有运行期连接池，init 和后续工具才能借用同一组数据库连接。
-    let profile_pool = sqlx::postgres::PgPoolOptions::new()
-        .connect(database_url)
-        .await?;
+    // What：CLI 复用单连接池，并将获取连接的等待上限设为 8 秒。
+    // Why：短命 CLI 的并发召回应共用连接，避免额外跨洋建连。
+    let pool_options = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(8));
+    // What：CLI 初次建连失败后立即重试一次。
+    // Why：重试限定在工具执行前，避免重放已经开始执行的写入命令。
+    let profile_pool = match pool_options.clone().connect(database_url).await {
+        Ok(pool) => pool,
+        Err(_) => pool_options.connect(database_url).await?,
+    };
     if cli_args.command.as_deref() == Some("init") {
         tools::dispatch_init_command(&profile_pool).await?;
         return Ok(());
