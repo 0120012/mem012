@@ -263,6 +263,12 @@ fn build_search_plan(
     })
 }
 
+fn literal_pattern(term: &str) -> String {
+    // What：构造不区分大小写的字面子串匹配模式。
+    // Why：转义通配符和反斜杠，避免 ILIKE 改变原有字面匹配语义。
+    format!("%{}%", term.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"))
+}
+
 async fn search_literal_candidates(
     context: &super::ToolContext<'_>,
     plan: &SearchPlan,
@@ -272,7 +278,10 @@ async fn search_literal_candidates(
     let field_enabled = |name: &str| plan.fields.iter().any(|field| field == name);
     let rows = sqlx::query_as::<_, (String, String, String, String, Option<String>, Vec<String>, f32, String)>(
         r#"
-        WITH scoped AS (
+        WITH query_terms AS (
+            SELECT term, '%' || replace(replace(replace(term, E'\\', E'\\\\'), '%', E'\\%'), '_', E'\\_') || '%' AS pattern
+            FROM regexp_split_to_table($1, '\s+') AS terms(term)
+        ), scoped AS (
             SELECT *,
                 concat_ws(' ',
                     CASE WHEN $2 THEN title_text END,
@@ -283,23 +292,28 @@ async fn search_literal_candidates(
                 ) AS search_text
             FROM memory_search_index
             WHERE status IN ('active', 'pending')
+                AND (($2 AND title_text ILIKE ANY($7::text[]))
+                    OR ($3 AND summary_text ILIKE ANY($7::text[]))
+                    OR ($4 AND keywords_text ILIKE ANY($7::text[]))
+                    OR ($5 AND content_text ILIKE ANY($7::text[]))
+                    OR ($6 AND recall_when_text ILIKE ANY($7::text[])))
         )
         SELECT memory_uuid::text, title_text, scoped.status, summary_text,
-            CASE WHEN $11 AND $5 AND (content_text % $1 OR strpos(lower(content_text), lower($1)) > 0
-                    OR EXISTS (SELECT 1 FROM regexp_split_to_table($1, '\s+') AS query_terms(term) WHERE strpos(lower(content_text), lower(term)) > 0))
+            CASE WHEN $11 AND $5 AND (content_text % $1 OR content_text ILIKE $12
+                    OR EXISTS (SELECT 1 FROM query_terms WHERE content_text ILIKE pattern))
                 THEN left(content_text, 120)
             END AS content_preview,
             ARRAY_REMOVE(ARRAY[
-                CASE WHEN $2 AND EXISTS (SELECT 1 FROM unnest($7::text[]) t WHERE strpos(lower(title_text), lower(t)) > 0) THEN 'title' END,
-                CASE WHEN $3 AND EXISTS (SELECT 1 FROM unnest($7::text[]) t WHERE strpos(lower(summary_text), lower(t)) > 0) THEN 'summary' END,
-                CASE WHEN $4 AND EXISTS (SELECT 1 FROM unnest($7::text[]) t WHERE strpos(lower(keywords_text), lower(t)) > 0) THEN 'keywords' END,
-                CASE WHEN $5 AND EXISTS (SELECT 1 FROM unnest($7::text[]) t WHERE strpos(lower(content_text), lower(t)) > 0) THEN 'content' END,
-                CASE WHEN $6 AND EXISTS (SELECT 1 FROM unnest($7::text[]) t WHERE strpos(lower(recall_when_text), lower(t)) > 0) THEN 'recall_when' END
+                CASE WHEN $2 AND EXISTS (SELECT 1 FROM unnest($7::text[]) t WHERE title_text ILIKE t) THEN 'title' END,
+                CASE WHEN $3 AND EXISTS (SELECT 1 FROM unnest($7::text[]) t WHERE summary_text ILIKE t) THEN 'summary' END,
+                CASE WHEN $4 AND EXISTS (SELECT 1 FROM unnest($7::text[]) t WHERE keywords_text ILIKE t) THEN 'keywords' END,
+                CASE WHEN $5 AND EXISTS (SELECT 1 FROM unnest($7::text[]) t WHERE content_text ILIKE t) THEN 'content' END,
+                CASE WHEN $6 AND EXISTS (SELECT 1 FROM unnest($7::text[]) t WHERE recall_when_text ILIKE t) THEN 'recall_when' END
             ]::text[], NULL) AS matched_fields,
             (
                 SELECT count(DISTINCT lower(term))::real
-                FROM regexp_split_to_table($1, '\s+') AS query_terms(term)
-                WHERE btrim(term) <> '' AND strpos(lower(search_text), lower(term)) > 0
+                FROM query_terms
+                WHERE btrim(term) <> '' AND search_text ILIKE pattern
             ) + GREATEST(
                 CASE WHEN $2 THEN similarity(title_text, $1) ELSE 0 END,
                 CASE WHEN $3 THEN similarity(summary_text, $1) ELSE 0 END,
@@ -309,18 +323,18 @@ async fn search_literal_candidates(
             ) AS score, u.updated_at::text AS updated_at
         FROM scoped JOIN memory_units u ON u.uuid = scoped.memory_uuid AND u.status IN ('active', 'pending')
         WHERE NOT EXISTS (SELECT 1 FROM unnest($7::text[]) AS terms(term) WHERE NOT (
-                ($2 AND strpos(lower(title_text), lower(term)) > 0)
-                OR ($3 AND strpos(lower(summary_text), lower(term)) > 0)
-                OR ($4 AND strpos(lower(keywords_text), lower(term)) > 0)
-                OR ($5 AND strpos(lower(content_text), lower(term)) > 0)
-                OR ($6 AND strpos(lower(recall_when_text), lower(term)) > 0)))
+                ($2 AND title_text ILIKE term)
+                OR ($3 AND summary_text ILIKE term)
+                OR ($4 AND keywords_text ILIKE term)
+                OR ($5 AND content_text ILIKE term)
+                OR ($6 AND recall_when_text ILIKE term)))
             AND NOT EXISTS (SELECT 1 FROM unnest($8::text[]) AS terms(term) WHERE
-                ($2 AND strpos(lower(title_text), lower(term)) > 0)
-                OR ($3 AND strpos(lower(summary_text), lower(term)) > 0)
-                OR ($4 AND strpos(lower(keywords_text), lower(term)) > 0)
-                OR ($5 AND strpos(lower(content_text), lower(term)) > 0)
-                OR ($6 AND strpos(lower(recall_when_text), lower(term)) > 0))
-            AND (cardinality($9::text[]) = 0 OR EXISTS (SELECT 1 FROM unnest($9::text[]) AS terms(term) WHERE strpos(lower(search_text), lower(term)) > 0))
+                ($2 AND title_text ILIKE term)
+                OR ($3 AND summary_text ILIKE term)
+                OR ($4 AND keywords_text ILIKE term)
+                OR ($5 AND content_text ILIKE term)
+                OR ($6 AND recall_when_text ILIKE term))
+            AND (cardinality($9::text[]) = 0 OR EXISTS (SELECT 1 FROM unnest($9::text[]) AS terms(term) WHERE search_text ILIKE term))
         ORDER BY score DESC, title_text ASC, memory_uuid ASC
         LIMIT $10
         "#,
@@ -331,11 +345,12 @@ async fn search_literal_candidates(
     .bind(field_enabled("keywords"))
     .bind(field_enabled("content"))
     .bind(field_enabled("recall_when"))
-    .bind(&plan.terms.all)
-    .bind(&plan.terms.none)
-    .bind(&plan.terms.any)
+    .bind(plan.terms.all.iter().map(|term| literal_pattern(term)).collect::<Vec<_>>())
+    .bind(plan.terms.none.iter().map(|term| literal_pattern(term)).collect::<Vec<_>>())
+    .bind(plan.terms.any.iter().map(|term| literal_pattern(term)).collect::<Vec<_>>())
     .bind(CANDIDATE_BUDGET)
     .bind(!plan.query.is_empty())
+    .bind(literal_pattern(&plan.query))
     .fetch_all(context.profile_pool)
     .await?;
     Ok(SearchOutcome {
@@ -405,7 +420,12 @@ async fn search_embedding_fallback(
             .join(",")
     );
     let mut tx = context.profile_pool.begin().await?;
-    sqlx::query("LOCK TABLE memory_embeddings IN ACCESS SHARE MODE").execute(&mut *tx).await?;
+    // What：锁定物理代并将 HNSW 搜索宽度对齐块候选预算。
+    // Why：默认 ef_search 可能小于块预算，合并发送设置避免增加网络往返。
+    sqlx::raw_sql(&format!(
+        "LOCK TABLE memory_embeddings IN ACCESS SHARE MODE; SET LOCAL hnsw.ef_search = {}",
+        CANDIDATE_BUDGET * 4
+    )).execute(&mut *tx).await?;
     let current_oid: i64 = sqlx::query_scalar("SELECT 'memory_embeddings'::regclass::oid::bigint")
         .fetch_one(&mut *tx).await?;
     if current_oid != table_oid {
@@ -419,12 +439,14 @@ async fn search_embedding_fallback(
             JOIN memory_units u ON u.uuid = e.memory_uuid AND u.revision = e.source_revision
             WHERE e.embedding_model = $2 AND e.embedding_dimension = $3
                 AND u.status IN ('active', 'pending')
-                AND (e.embedding <=> $1::vector) <= $5
+            ORDER BY e.embedding <=> $1::vector
+            LIMIT $6
         )
         SELECT memory_uuid::text, title_text, status, summary_text,
             NULL::text AS content_preview, ARRAY[]::text[] AS matched_fields, (1 - distance)::real AS score, memories.updated_at::text
         FROM (
-            SELECT memory_uuid, min(distance) AS distance, max(updated_at) AS updated_at FROM scoped GROUP BY memory_uuid
+            SELECT memory_uuid, min(distance) AS distance, max(updated_at) AS updated_at
+            FROM scoped WHERE distance <= $5 GROUP BY memory_uuid
         ) memories
         JOIN memory_search_index USING (memory_uuid)
         WHERE status IN ('active', 'pending')
@@ -437,6 +459,7 @@ async fn search_embedding_fallback(
     .bind(settings.dimension as i32)
     .bind(CANDIDATE_BUDGET)
     .bind(settings.fallback_max_distance)
+    .bind(CANDIDATE_BUDGET * 4)
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;

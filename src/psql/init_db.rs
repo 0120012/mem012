@@ -385,6 +385,8 @@ async fn cr_memory_indexes(
             .await?;
     }
 
+    // What：保留搜索投影的 trgm 索引和工作态的约束、排序索引。
+    // Why：搜索不再消费工作态文本索引，重复索引只增加写入与存储开销。
     let indexes = [
         "CREATE INDEX IF NOT EXISTS memory_units_category_status_idx ON memory_units (category, status)",
         "CREATE INDEX IF NOT EXISTS memory_units_status_updated_at_idx ON memory_units (status, updated_at)",
@@ -406,9 +408,6 @@ async fn cr_memory_indexes(
         "CREATE INDEX IF NOT EXISTS memory_search_index_content_text_trgm_idx ON memory_search_index USING gin (content_text gin_trgm_ops)",
         "CREATE INDEX IF NOT EXISTS memory_search_index_recall_when_text_trgm_idx ON memory_search_index USING gin (recall_when_text gin_trgm_ops)",
         "CREATE INDEX IF NOT EXISTS memory_search_index_all_text_trgm_idx ON memory_search_index USING gin (all_text gin_trgm_ops)",
-        "CREATE INDEX IF NOT EXISTS memory_units_title_norm_trgm_idx ON memory_units USING gin (title_norm gin_trgm_ops)",
-        "CREATE INDEX IF NOT EXISTS memory_units_summary_trgm_idx ON memory_units USING gin (summary gin_trgm_ops)",
-        "CREATE INDEX IF NOT EXISTS memory_units_content_trgm_idx ON memory_units USING gin (content gin_trgm_ops)",
     ];
 
     for index_sql in indexes {
@@ -502,6 +501,7 @@ async fn cr_memory_search_index_table(pool: &Pool<Postgres>) -> Result<(), sqlx:
 }
 
 async fn memory_indexes_ready(pool: &Pool<Postgres>) -> Result<bool, sqlx::Error> {
+    // What：只检查当前仍需维护的索引是否齐全。
     // Why：CREATE INDEX IF NOT EXISTS 仍会逐条访问数据库，先检测完整性可以让已初始化库直接跳过索引阶段。
     let ready: bool = sqlx::query_scalar(
         r#"
@@ -526,9 +526,6 @@ async fn memory_indexes_ready(pool: &Pool<Postgres>) -> Result<bool, sqlx::Error
             AND to_regclass('public.memory_search_index_content_text_trgm_idx') IS NOT NULL
             AND to_regclass('public.memory_search_index_recall_when_text_trgm_idx') IS NOT NULL
             AND to_regclass('public.memory_search_index_all_text_trgm_idx') IS NOT NULL
-            AND to_regclass('public.memory_units_title_norm_trgm_idx') IS NOT NULL
-            AND to_regclass('public.memory_units_summary_trgm_idx') IS NOT NULL
-            AND to_regclass('public.memory_units_content_trgm_idx') IS NOT NULL
         "#,
     )
     .fetch_one(pool)
