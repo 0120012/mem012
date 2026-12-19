@@ -7,6 +7,8 @@ mod projects;
 mod trash;
 mod utils;
 
+use std::time::Duration;
+
 pub(crate) use changes::generate_embedding_for_memory;
 
 #[derive(Clone, Default)]
@@ -33,7 +35,10 @@ impl AppState {
         let mut pools = std::collections::HashMap::new();
         for (profile, database_url) in entries {
             let pool = match sqlx::postgres::PgPoolOptions::new()
-                .max_connections(5)
+                .max_connections(2)
+                .min_connections(0)
+                .idle_timeout(Duration::from_secs(60))
+                .acquire_timeout(Duration::from_secs(10))
                 .connect_lazy(database_url)
             {
                 Ok(pool) => pool,
@@ -142,7 +147,7 @@ mod pool_state_tests {
 
         assert!(std::ptr::eq(codex, codex_again));
         assert!(!std::ptr::eq(codex, claude));
-        assert_eq!(codex.options().get_max_connections(), 5);
+        assert_eq!(codex.options().get_max_connections(), 2);
         assert!(state
             .pool_for("codex", "postgres://user:pass@localhost/changed")
             .is_none());
