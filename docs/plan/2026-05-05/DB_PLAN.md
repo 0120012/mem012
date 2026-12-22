@@ -25,7 +25,7 @@ profile 独立库 + share profile + category 分类 + Memory Unit + 关键词主
 
 ## 账户与 share 边界
 
-`mem_012/docs/PSQL_Account.md` 定义的是“一 profile 一私库”：
+[docs/report/2026-05-05/PSQL_Account.md](../../report/2026-05-05/PSQL_Account.md) 定义的是“一 profile 一私库”：
 
 ```text
 profile <profile> -> mem_<profile>

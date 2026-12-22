@@ -1,0 +1,103 @@
+# `search_memory` 全链路 100x 性能优化计划
+
+## 基线与目标
+
+- **Git 基线**：`4c69ece4e807c60e88307143a889e997ccee61d3`
+  - 工作区已含未提交前置改动：`src/provider/http.rs`（`reqwest::Client` 进程内缓存）、`src/provider/rerank.rs`（`OnceLock` 分词器进程内缓存）。
+- **核心目标**：系统性重构与优化 `main.rs` → `search_memory` 整条检索链路，冲刺 **100 倍性能提升**（按 Amdahl 定律分两层达成）：
+  - **层 1（单进程 CLI 内代码 + DB + 协议优化）**：本地 CPU 耗时降低 **50x–100x**（消除 16 MB 分词器冷启动与重复分词），跨洋 DB RTT 从 **~11 次压至 2 次**，消除 `memory_embeddings` 全表扫描，解除 Embedding HTTP 前置阻塞。
+  - **层 2（架构级常驻复用 + 片段重排 + 缓存）**：通过复用常驻服务消除冷建连/冷 TLS/冷加载，压缩远程 Rerank token 负载，把端到端 wall-clock 推向 **10x–100x** 量级（热点查询进入毫秒级）。
+
+## 现状瓶颈全景与优化目标时序
+
+```text
+【现状：短命 CLI + 假并行 + 11 次串行 DB RTT + 16MB 冷解析】
+进程/配置: [多线程runtime + 4次TOML解析]
+PG建连:      [跨洋TCP+TLS+Auth]
+DB(1条):                       [== 路线K大SQL ==][== read_cfg(4RTT+全表扫) ==]            [== HNSW(5RTT) ==][= 回查5列 =]
+HTTP(Emb):                                                                    [= 冷TLS+Embed =]
+CPU/Rerank:                                                                                                           [16MB SHA256+JSON解析+3次分词][= 80篇全文Rerank =]
+
+【目标：常驻复用 + 真并行 + 2 次 DB RTT + 零冷解析 + 精准片段】
+常驻入口:  [Unix/HTTP 复用常驻 PgPool + HTTP Keep-Alive + 内存 Tokenizer] (~0ms 冷启动)
+DB(热连):  [== 路线K精简SQL(1RTT) ==]    [== HNSW+单次校验(1RTT) ==]
+HTTP(Emb): [====== Embed HTTP ======]  <-- 0ms 立即并发，与路线K 100% 重叠
+Rerank:                                  [免分词快路径/单次分词 + 仅命中片段 + 流水线并发]
+```
+
+## 约束与待确认门禁
+
+- **切片纪律**：执行期单轮只做单一职责逻辑切片（逻辑 diff < `35` 行），单切片静态审阅、全部切片完成后统一测试回归；启动执行前将本计划移入 `docs/cook/2026-12-22/search_memory_100x_perf_plan.md`。
+- **质量红线**：所有检索语义（大小写不敏感、`include` 全部命中、`exclude` 任一排除、`filters` 字段约束、可见态 `active`/`pending`、物理代与模型/维度一致性）不得静默破坏；以 `docs/search_memory_quality_cases.json` 与现有 Rust 单测作为回归底线。
+- **数据安全**：不输出密钥、凭据或真实记忆正文；涉及 DB schema/约束变更须先只读核查并在测试库或单 profile 试点验证。
+- **阶段门禁（执行对应 Phase 前须与用户确认）**：
+  - [ ] **门禁 A（口径与基线）**：确认 100x 口径（端到端 wall-clock vs 本地+DB），是否先跑一次真实分段计时剖析并产出 `docs/report/2026-12-22/search_memory_perf_baseline.md`。
+  - [ ] **门禁 B（Schema 演进）**：是否允许为 `memory_search_index` 增加 `updated_at` 列、以及为 `memory_embeddings` 引入模型 `CHECK` 约束或单行元数据以消除全表扫描。
+  - [ ] **门禁 C（Rerank 片段与超时策略）**：是否允许启用 `vector_range`/关键词窗口裁剪长文重排输入，以及将交互式 `search_memory` 的超时/重试与后台回填（180s / `[5,20,60]s`）拆离。
+  - [ ] **门禁 D（架构级常驻复用）**：是否允许 CLI `search_memory` 优先走常驻 `mem012 server`（或本机 daemon）复用连接池、HTTP Keep-Alive、Tokenizer 与可选查询缓存。
+
+---
+
+## 分阶段步骤
+
+### Phase 0：真实基线剖析（先量化，再动刀）
+- [x] 在临时诊断分支或可开关的计时输出中，测量单次 `search_memory` 9 个阶段的真实毫秒耗时（进程启动/配置解析、PG 建连、路线 K、`read_current_embedding_config`、Embedding HTTP、HNSW 事务、`build_rerank_documents`、Tokenizer 加载与分词、Rerank HTTP）。
+- [x] 将基线数据、样本特征与各段耗时占比固化到 [search_memory_perf_baseline.md](../../report/2026-12-22/search_memory_perf_baseline.md)，确定每阶段收益上限。
+
+### Phase 1：消除 P0 阻断与零语义风险提速（纯代码/协议，不改架构）
+- [ ] **1.0 消除 `sqlx` 跨洋协议放大（Phase 0 新发现 P0）**（`src/main.rs`, `src/tools/search_memory.rs`）
+  - 短命 CLI `PgPoolOptions` 关闭 `test_before_acquire(false)`（消除每次 `acquire()`/`begin()` 白耗 1 RTT = 247ms 的 `PING`）。
+  - 短命 CLI 单次查询显式使用 `.persistent(false)`（消除每条语句首次执行的 `Parse+Describe` 额外 1 RTT = 247ms）。
+  - 评估 `profile_pool.close()` 偶发消耗 247ms 的原因（保留优雅 `Terminate` 的同时避免多余同步等待）。
+- [ ] **1.1 入口瘦身与参数前移**（`src/main.rs`, `src/config.rs`, `src/tools/search_memory.rs`）
+  - CLI 路径改为 `tokio::runtime::Builder::new_current_thread()`，仅 `server` 使用 `multi_thread`。
+  - `config::parse_config_text` 消除双次 `toml::from_str` 解析，并禁止下游重复读盘 `load_config("config.toml")`。
+  - 将 `search_memory` 的请求解析与校验前移到 `prepare_profile_command`（建连前失败）；传递 `Value` 所有权消除 `args.clone()`。
+- [ ] **1.2 解除假并行 + 消灭 `memory_embeddings` 全表扫描**（`src/psql/init_db.rs`, `src/tools/search_memory.rs`，依赖门禁 B）
+  - 移除 `search_embedding_fallback` 发 HTTP 前的 `read_current_embedding_config` 独立事务（-4 RTT，-2 次 TOML 解析，消除全表 `vector_dims()` 扫描）。
+  - 路线 V 0 ms 立即发出 `request_embedding` HTTP，与路线 K 在单连接上真正 100% 重叠执行。
+  - 向量返回后，在单次查询内用 `pg_attribute` + 表级模型约束/元数据核验维度与模型一致性；通过连接选项或单语句设置 `hnsw.ef_search`，合并掉独立 OID 往返与冗余锁（5 RTT → 1~2 RTT）。
+  - 向量序列化改为预分配 `String` + `write!`（或二进制协议），消除 1024+ 次小字符串堆分配。
+- [ ] **1.3 消灭 16 MB Tokenizer 冷解析与 3 次重复分词**（`src/provider/rerank.rs`）
+  - 移除编译期 `include_bytes!` 在运行期重复执行的 16 MB SHA256 计算（保留在单元测试校验）。
+  - 增加基于字节/字符保守上界的免 Tokenizer 快路径：单文档与整批保守上界远低于 8192 / 32768 时直接跳过加载 16 MB 分词器。
+  - 需要分词时：`query` 预算移出循环只算 1 次；`split_rerank_document` 直接返回 `(String, usize)` 消除 3 次重复分词；超长文回退由 `end -= 1` 改为二分查找。
+- [ ] **1.4 消除 `build_rerank_documents` 独立 RTT 与冗余列传输**（`src/tools/search_memory.rs`）
+  - 仅按 `plan.fields` 动态选取所需文本列，避免 `filters` 不含 `content` 时跨洋拉取整篇 `content_text`。
+  - 评估在路线 K/V 召回阶段按需携带文本或仅在必要时做单次按列裁剪回查，压缩掉独立回查 RTT。
+- [ ] **1.5 交互式搜索重试与超时隔离**（`src/provider/embedding.rs`, `src/provider/http.rs`，依赖门禁 C）
+  - 拆分交互式检索与后台迁移的 HTTP 超时及重试策略，避免远程抖动时交互式搜索阻塞 `[5, 20, 60]s`（85 秒）或 180 秒。
+
+### Phase 2：字面检索 SQL 与索引深度优化（`src/tools/search_memory.rs`, `src/psql/init_db.rs`, `src/psql/search_index.rs`）
+- [ ] **2.1 预过滤索引与单表收敛**
+  - 默认全字段搜索时优先用 `all_text ILIKE ALL($include)` 走单张 `memory_search_index_all_text_trgm_idx` 交集预过滤（外层保留精准逐字段检查防跨字段拼接误命中）。
+  - 在 `memory_search_index` 增加并同步 `updated_at`（依赖门禁 B），字面召回免 `JOIN memory_units`。
+- [ ] **2.2 消除全量 `similarity(content_text, $1)` 与重复扫描**
+  - 在 Rust 侧预处理 `query_terms`（去重、lower、转义），移除 PG 正则拆分及死条件 `$9`/`$11`。
+  - 去掉 `scoped` 中 `SELECT *` 与 `concat_ws` 全文大拷贝；仅在 `LIMIT 40` 后对最多 40 条候选计算 `content_preview` 与 `matched_fields`，避免全量命中行计算昂贵的 `similarity(content_text, $1)`。
+  - `merge_recalls` 改用 `HashMap` 实现 $O(N)$ 去重合并。
+- [ ] **2.3 1~2 字中文短词索引评估**
+  - 在目标库核查 1~2 字中文 `terms.include` 的执行计划与耗时；若成为真实瓶颈，按数据规模评估 `pg_bigm` 扩展或常驻内存倒排方案。
+
+### Phase 3：Rerank 载荷裁剪与流水线并发（`src/tools/search_memory.rs`, `src/provider/rerank.rs`，依赖门禁 C）
+- [ ] **3.1 接通 `vector_range` 与关键词证据窗口**
+  - 向量路从 `memory_embeddings` 返回命中块的 `content_start_byte..content_end_byte` 与 `title_path`，填充 `SearchCandidate.vector_range`。
+  - 对超长正文，仅截取命中块/关键词上下文窗口参与 Rerank，将发送给远程 Cross-Encoder 的总 token 数压缩 5x–20x。
+- [ ] **3.2 分批重排流水线化**
+  - 将 `request_chunked_rerank` 的双批硬同步（`pending` + `tokio::try_join!`）改为有界流式并发（`futures_util::stream::buffer_unordered`），消除批次间等待空洞。
+
+### Phase 4：架构级常驻复用与缓存（冲刺端到端 100x，依赖门禁 D）
+- [ ] **4.1 复用常驻 `mem012 server` / 本机 Daemon 执行 `search_memory`**
+  - 在 `src/api/` 增加受鉴权的内部搜索接口（或本机 Unix Domain Socket 入口），复用意图明确的 `AppState`（常驻 `PgPool` + 常驻 `reqwest::Client` Keep-Alive + 常驻内存 `Tokenizer` + PG Prepared Statement 缓存）。
+  - CLI `search_memory` 优先走常驻通道，失败时按策略回退直连或明确报错。
+- [ ] **4.2 热点查询缓存（可选）**
+  - 在常驻服务层引入有界 TTL/LRU 的 Query Embedding 缓存（规避相同/高频查询重复请求远端 Embedding API），并在需要时评估只读搜索投影的轻量内存缓存（配合写入 revision 失效）。
+
+---
+
+## 验收标准
+
+- **功能与质量回归**：全部 Rust 单元测试与集成测试通过；`docs/search_memory_quality_cases.json` 离线质量用例不退化（Phase 3 片段裁剪单独输出对比报告）。
+- **SQL 与执行计划验证**：在真实/模拟目标库使用 `EXPLAIN (ANALYZE, BUFFERS)` 验证 `memory_embeddings` 零全表扫描、HNSW 与 GIN 索引有效命中、总 DB RTT ≤ 2 次。
+- **性能定量验收**：每个 Phase 完成后按 Phase 0 同一组基准查询复测并记录到 `docs/report/2026-12-22/search_memory_perf_validation.md`，对比各阶段毫秒耗时与加速倍数。
+- **提交与归档**：全部验收通过后，仅在用户明确要求时提交主线变更，并将本计划归档至 `docs/.arcchive/plan/2026-12-22/search_memory_100x_perf_plan.md`。

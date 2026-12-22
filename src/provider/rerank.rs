@@ -123,13 +123,22 @@ async fn request_chunked_rerank(
     Ok(results)
 }
 
-pub(crate) fn load_rerank_tokenizer(model: &str) -> ProviderResult<tokenizers::Tokenizer> {
-    // What：加载已冻结模型的实际 tokenizer，并禁用隐式截断。
-    // Why：必须按 query/document 完整输入计数，未知模型不能借用其他分词器。
-    use sha2::{Digest, Sha256};
+pub(crate) fn load_rerank_tokenizer(model: &str) -> ProviderResult<&'static tokenizers::Tokenizer> {
+    // What：校验模型后，返回进程内懒加载的共享分词器。
+    // Why：避免每次重排重复校验和解析大词表，也避免复制缓存中的分词器。
     if !matches!(model, "BAAI/bge-reranker-v2-m3" | "bge-reranker-v2-m3") {
         return Err(format!("尚未冻结 rerank 模型的 tokenizer: {model}").into());
     }
+    static TOKENIZER: std::sync::OnceLock<ProviderResult<tokenizers::Tokenizer>> =
+        std::sync::OnceLock::new();
+    TOKENIZER.get_or_init(parse_rerank_tokenizer).as_ref()
+        .map_err(|error| error.to_string().into())
+}
+
+fn parse_rerank_tokenizer() -> ProviderResult<tokenizers::Tokenizer> {
+    // What：校验并解析已冻结模型的分词器，关闭隐式截断与填充。
+    // Why：首次加载仍须确认资源完整性，并按完整 query/document 计算预算。
+    use sha2::{Digest, Sha256};
     let data = include_bytes!("../../models/bge-reranker-v2-m3/tokenizer.json");
     if format!("{:x}", Sha256::digest(&data))
         != "69564b696052886ed0ac63fa393e928384e0f8caada38c1f4864a9bfbf379c15"

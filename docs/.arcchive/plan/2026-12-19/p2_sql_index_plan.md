@@ -31,5 +31,5 @@
 - [x] exclude / any 条件改为 ILIKE。
 - [x] 查询词计分与预览条件改为 ILIKE。
 - [x] 核对其他消费者，停止创建重复 memory_units trgm 索引并同步就绪检查。
-- [x] 统一测试并执行真实 SQL / EXPLAIN 验收，结果见 p2_sql_index_validation.md。
-- [x] 完成 claude 试点与其余八个 profile 的在线维护，结果见 p2_claude_maintenance.md 和 profiles_maintenance_report.md；VACUUM FULL 留待维护窗口。
+- [x] 统一测试并执行真实 SQL / EXPLAIN 验收，结果见 [p2_sql_index_validation.md](../../../report/2026-12-19/p2_sql_index_validation.md)。
+- [x] 完成 claude 试点与其余八个 profile 的在线维护，结果见 [p2_claude_maintenance.md](../../../report/2026-12-19/p2_claude_maintenance.md) 和 [profiles_maintenance_report.md](../../../report/2026-12-19/profiles_maintenance_report.md)；VACUUM FULL 留待维护窗口。
