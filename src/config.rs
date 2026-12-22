@@ -3,21 +3,49 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 
 #[derive(Deserialize)]
-pub struct Config {
+struct RawConfig {
     database: BTreeMap<String, String>,
     #[serde(default)]
     categories: CategoriesConfig,
     #[serde(default)]
     rerank: RerankConfig,
-    embeddings: EmbeddingsConfig,
+    embeddings: RawEmbeddingsConfig,
     #[serde(default)]
     network: NetworkConfig,
     #[serde(default)]
     debug: DebugConfig,
+    cleanup: Option<RawCleanupConfig>,
+    server: ServerConfig,
+    #[serde(default)]
+    client: ClientConfig,
+}
+
+#[derive(Deserialize)]
+struct RawEmbeddingsConfig {
+    embeddings_api: String,
+    embeddings_api_type: Option<String>,
+    embeddings_key: Option<String>,
+    embeddings_model: Option<String>,
+    embeddings_dimension: Option<usize>,
+    embeddings_fallback_max_distance: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct RawCleanupConfig {
+    trash_retention_minutes: Option<u64>,
+    sweep_interval_minutes: Option<u64>,
+}
+
+pub struct Config {
+    database: BTreeMap<String, String>,
+    categories: CategoriesConfig,
+    rerank: RerankConfig,
+    embeddings: EmbeddingsConfig,
+    network: NetworkConfig,
+    debug: DebugConfig,
     #[allow(dead_code)]
     cleanup: CleanupConfig,
     server: ServerConfig,
-    #[serde(default)]
     client: ClientConfig,
 }
 
@@ -57,7 +85,6 @@ pub struct EmbeddingSettings {
     pub proxy: Option<String>,
 }
 
-#[derive(Deserialize)]
 struct EmbeddingsConfig {
     embeddings_api: String,
     embeddings_api_type: Option<String>,
@@ -79,7 +106,6 @@ struct DebugConfig {
 }
 
 #[allow(dead_code)]
-#[derive(Deserialize)]
 struct CleanupConfig {
     trash_retention_minutes: u64,
     sweep_interval_minutes: u64,
@@ -299,22 +325,42 @@ fn config_path_from_env(
 }
 
 fn parse_config_text(text: &str) -> Result<Config, Box<dyn std::error::Error>> {
-    let raw_config: toml::Value = toml::from_str(text)?;
-    let cleanup = raw_config
-        .get("cleanup")
-        .and_then(toml::Value::as_table)
-        .ok_or("配置缺少 [cleanup] 段")?;
-    if !cleanup.contains_key("trash_retention_minutes") {
-        return Err("配置缺少 [cleanup].trash_retention_minutes".into());
-    }
-    if !cleanup.contains_key("sweep_interval_minutes") {
-        return Err("配置缺少 [cleanup].sweep_interval_minutes".into());
-    }
+    // What：单次反序列化 TOML 文本并按既定优先级校验必填段与字段。
+    // Why：避免先解析为通用 toml::Value 再二次解析为强类型 Config 的重复开销。
+    let raw: RawConfig = toml::from_str(text)?;
+    let cleanup = raw.cleanup.ok_or("配置缺少 [cleanup] 段")?;
+    let trash_retention_minutes = cleanup
+        .trash_retention_minutes
+        .ok_or("配置缺少 [cleanup].trash_retention_minutes")?;
+    let sweep_interval_minutes = cleanup
+        .sweep_interval_minutes
+        .ok_or("配置缺少 [cleanup].sweep_interval_minutes")?;
+    let embeddings_key = raw
+        .embeddings
+        .embeddings_key
+        .ok_or("配置缺少 [embeddings].embeddings_key")?;
 
-    // 2、配置读取到struct config
-    let config: Config = toml::from_str(text)?;
-
-    Ok(config)
+    Ok(Config {
+        database: raw.database,
+        categories: raw.categories,
+        rerank: raw.rerank,
+        embeddings: EmbeddingsConfig {
+            embeddings_api: raw.embeddings.embeddings_api,
+            embeddings_api_type: raw.embeddings.embeddings_api_type,
+            embeddings_key,
+            embeddings_model: raw.embeddings.embeddings_model,
+            embeddings_dimension: raw.embeddings.embeddings_dimension,
+            embeddings_fallback_max_distance: raw.embeddings.embeddings_fallback_max_distance,
+        },
+        network: raw.network,
+        debug: raw.debug,
+        cleanup: CleanupConfig {
+            trash_retention_minutes,
+            sweep_interval_minutes,
+        },
+        server: raw.server,
+        client: raw.client,
+    })
 }
 
 pub fn append_database_profile_text(

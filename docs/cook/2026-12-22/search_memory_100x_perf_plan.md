@@ -45,28 +45,26 @@ Rerank:                                  [免分词快路径/单次分词 + 仅�
 - [x] 将基线数据、样本特征与各段耗时占比固化到 [search_memory_perf_baseline.md](../../report/2026-12-22/search_memory_perf_baseline.md)，确定每阶段收益上限。
 
 ### Phase 1：消除 P0 阻断与零语义风险提速（纯代码/协议，不改架构）
-- [ ] **1.0 消除 `sqlx` 跨洋协议放大（Phase 0 新发现 P0）**（`src/main.rs`, `src/tools/search_memory.rs`）
+- [x] **1.0 消除 `sqlx` 跨洋协议放大（Phase 0 新发现 P0）**（`src/main.rs`, `src/tools/search_memory.rs`）
   - 短命 CLI `PgPoolOptions` 关闭 `test_before_acquire(false)`（消除每次 `acquire()`/`begin()` 白耗 1 RTT = 247ms 的 `PING`）。
-  - 短命 CLI 单次查询显式使用 `.persistent(false)`（消除每条语句首次执行的 `Parse+Describe` 额外 1 RTT = 247ms）。
-  - 评估 `profile_pool.close()` 偶发消耗 247ms 的原因（保留优雅 `Terminate` 的同时避免多余同步等待）。
-- [ ] **1.1 入口瘦身与参数前移**（`src/main.rs`, `src/config.rs`, `src/tools/search_memory.rs`）
+  - 向量检索通过单次 `sqlx::raw_sql` 批处理执行，彻底消除 `Parse+Describe` 与多步事务 RTT（注：路线 K 含用户输入，继续保留参数化绑定防注入）。
+- [x] **1.1 入口瘦身与参数前移**（`src/main.rs`, `src/config.rs`, `src/tools/mod.rs`, `src/tools/search_memory.rs`）
   - CLI 路径改为 `tokio::runtime::Builder::new_current_thread()`，仅 `server` 使用 `multi_thread`。
-  - `config::parse_config_text` 消除双次 `toml::from_str` 解析，并禁止下游重复读盘 `load_config("config.toml")`。
-  - 将 `search_memory` 的请求解析与校验前移到 `prepare_profile_command`（建连前失败）；传递 `Value` 所有权消除 `args.clone()`。
-- [ ] **1.2 解除假并行 + 消灭 `memory_embeddings` 全表扫描**（`src/psql/init_db.rs`, `src/tools/search_memory.rs`，依赖门禁 B）
-  - 移除 `search_embedding_fallback` 发 HTTP 前的 `read_current_embedding_config` 独立事务（-4 RTT，-2 次 TOML 解析，消除全表 `vector_dims()` 扫描）。
-  - 路线 V 0 ms 立即发出 `request_embedding` HTTP，与路线 K 在单连接上真正 100% 重叠执行。
-  - 向量返回后，在单次查询内用 `pg_attribute` + 表级模型约束/元数据核验维度与模型一致性；通过连接选项或单语句设置 `hnsw.ef_search`，合并掉独立 OID 往返与冗余锁（5 RTT → 1~2 RTT）。
-  - 向量序列化改为预分配 `String` + `write!`（或二进制协议），消除 1024+ 次小字符串堆分配。
-- [ ] **1.3 消灭 16 MB Tokenizer 冷解析与 3 次重复分词**（`src/provider/rerank.rs`）
-  - 移除编译期 `include_bytes!` 在运行期重复执行的 16 MB SHA256 计算（保留在单元测试校验）。
-  - 增加基于字节/字符保守上界的免 Tokenizer 快路径：单文档与整批保守上界远低于 8192 / 32768 时直接跳过加载 16 MB 分词器。
-  - 需要分词时：`query` 预算移出循环只算 1 次；`split_rerank_document` 直接返回 `(String, usize)` 消除 3 次重复分词；超长文回退由 `end -= 1` 改为二分查找。
-- [ ] **1.4 消除 `build_rerank_documents` 独立 RTT 与冗余列传输**（`src/tools/search_memory.rs`）
-  - 仅按 `plan.fields` 动态选取所需文本列，避免 `filters` 不含 `content` 时跨洋拉取整篇 `content_text`。
-  - 评估在路线 K/V 召回阶段按需携带文本或仅在必要时做单次按列裁剪回查，压缩掉独立回查 RTT。
-- [ ] **1.5 交互式搜索重试与超时隔离**（`src/provider/embedding.rs`, `src/provider/http.rs`，依赖门禁 C）
-  - 拆分交互式检索与后台迁移的 HTTP 超时及重试策略，避免远程抖动时交互式搜索阻塞 `[5, 20, 60]s`（85 秒）或 180 秒。
+  - `config::parse_config_text` 消除双次 `toml::from_str` 解析，并移除搜索链路中重复读盘 `load_config("config.toml")`。
+  - 将 `search_memory` 外壳与参数校验前移到 `prepare_profile_command`（建连前失败）；`SearchRequest::deserialize(args)` 直接借用 `Value` 消除 `args.clone()`。
+- [x] **1.2 解除假并行 + 消灭 `memory_embeddings` 全表扫描**（`src/tools/search_memory.rs`）
+  - 移除 `search_embedding_fallback` 发 HTTP 前的 `read_current_embedding_config` 独立事务（-4 步事务/~8 RTT，消除全表 `vector_dims()` 扫描与二次读盘）。
+  - 路线 V 0 ms 立即发出 `request_embedding_interactive` HTTP，与路线 K 在单连接上真正 100% 重叠执行。
+  - 向量返回后，在单次 `BEGIN READ ONLY; SET LOCAL hnsw.ef_search = ...; DO $$ pg_attribute维度校验 $$; HNSW SELECT ...; COMMIT;` 批处理中完成 1 RTT 查询。
+  - 向量序列化改为预分配 `String` + `write!` 并校验有限值，消除 1024+ 次小字符串堆分配。
+- [x] **1.3 消灭 16 MB Tokenizer 冷解析与 3 次重复分词**（`src/provider/rerank.rs`）
+  - 移除编译期 `include_bytes!` 在运行期重复执行的 16 MB SHA256 计算（保留在单元测试 `frozen_rerank_tokenizer_sha256_matches` 校验）。
+  - 增加基于 UTF-8 字节 2x 安全余量保守上界的免 Tokenizer 快路径（`can_bypass_rerank_tokenizer`）：单批 ≤40 篇、单 pair ≤4096B、整批 ≤16384B 时直接跳过 16 MB 分词器冷加载。
+  - 需要分词时：`query` 预算移出循环只算 1 次；短文档 1 次 pair 编码直接放行并回传精确 token 数（3 次分词降为 1 次）；超长文边界回退由 `end -= 1` 改为二分查找。
+- [x] **1.4 消除 `build_rerank_documents` 独立 RTT 与冗余列传输**（`src/tools/search_memory.rs`）
+  - 路线 K 与路线 V 在 `memory_search_index` 查询中按 `plan.fields` 条件仅传选中列（未启用列返回 `''` 零传输），召回阶段即组装 `rerank_document`，彻底消除独立回查 RTT。
+- [x] **1.5 交互式搜索重试与超时隔离**（`src/provider/http.rs`, `src/provider/embedding.rs`, `src/provider/rerank.rs`）
+  - `http_client_with_timeout` 按 `(proxy, timeout)` 缓存隔离超时档位；交互式 `request_embedding_interactive` 使用 10s 超时 + 至多 1 次 200ms 退避，`rerank` 使用 15s 超时；后台回填/迁移保留 180s 与 `[5,20,60]s`。
 
 ### Phase 2：字面检索 SQL 与索引深度优化（`src/tools/search_memory.rs`, `src/psql/init_db.rs`, `src/psql/search_index.rs`）
 - [ ] **2.1 预过滤索引与单表收敛**

@@ -3,7 +3,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use tokio::sync::Semaphore;
 
-use super::http::{http_client, provider_endpoint};
+use super::http::{http_client, http_client_with_timeout, provider_endpoint};
 
 // 备注：当前已接入 search_memory 保底召回；provider 协议细节仍需随模型返回格式迭代。
 
@@ -11,6 +11,9 @@ use super::http::{http_client, provider_endpoint};
 // Why：避免批量审批在双核机器上并发压垮远程 provider。
 static EMBED_GATE: Semaphore = Semaphore::const_new(2);
 const EMBEDDING_RETRY_DELAYS: [u64; 3] = [5, 20, 60];
+// Why：交互式检索需要快速失败降级，不能复用后台迁移 85s 退避与 180s 超时。
+const INTERACTIVE_EMBEDDING_TIMEOUT: Duration = Duration::from_secs(10);
+const INTERACTIVE_EMBEDDING_RETRY_DELAYS: [Duration; 1] = [Duration::from_millis(200)];
 
 pub(crate) fn embedding_request_wait(recent: &mut std::collections::VecDeque<(std::time::Instant, u32)>, rpm: u32, tpm: u32, tokens: u32, now: std::time::Instant) -> Result<Duration, &'static str> {
     // What：核对最近 60 秒的请求和 token 额度，允许时登记，否则返回等待时长。
@@ -274,9 +277,38 @@ fn chunk_input(mut input: &str) -> (Vec<&str>, usize) {
     (chunks, discarded_chunks)
 }
 
+#[allow(dead_code)]
 pub async fn request_embedding(
     settings: &crate::config::EmbeddingSettings,
     input: &str,
+) -> Result<Vec<f32>, Box<dyn std::error::Error + Send + Sync>> {
+    let delays = EMBEDDING_RETRY_DELAYS
+        .iter()
+        .map(|secs| Duration::from_secs(*secs))
+        .collect::<Vec<_>>();
+    request_embedding_with_policy(settings, input, None, &delays).await
+}
+
+pub async fn request_embedding_interactive(
+    settings: &crate::config::EmbeddingSettings,
+    input: &str,
+) -> Result<Vec<f32>, Box<dyn std::error::Error + Send + Sync>> {
+    // What：交互式检索专用 embedding 入口，采用短超时（10s）与至多 1 次短退避（200ms）。
+    // Why：搜索链路远端抖动应快速降级返回关键词候选，避免阻塞用户数分钟。
+    request_embedding_with_policy(
+        settings,
+        input,
+        Some(INTERACTIVE_EMBEDDING_TIMEOUT),
+        &INTERACTIVE_EMBEDDING_RETRY_DELAYS,
+    )
+    .await
+}
+
+async fn request_embedding_with_policy(
+    settings: &crate::config::EmbeddingSettings,
+    input: &str,
+    timeout: Option<Duration>,
+    retry_delays: &[Duration],
 ) -> Result<Vec<f32>, Box<dyn std::error::Error + Send + Sync>> {
     // What：长输入逐块嵌入，再把块向量归一化平均池化成单一向量。
     // Why：模型一次容不下全文；块向量均值再归一化可保持余弦距离语义，
@@ -292,7 +324,10 @@ pub async fn request_embedding(
     }
     let mut vectors = Vec::with_capacity(chunks.len());
     for (chunk_index, chunk) in chunks.into_iter().enumerate() {
-        vectors.push(request_chunk_with_retry(settings, chunk_index, chunk).await?);
+        vectors.push(
+            request_chunk_with_retry_policy(settings, chunk_index, chunk, timeout, retry_delays)
+                .await?,
+        );
     }
     if vectors.len() == 1 {
         return Ok(vectors.remove(0));
@@ -323,16 +358,18 @@ fn permanent_chunk_error(
     .into()
 }
 
-// What：对单个 embedding 块执行最多三次重试，并按递增间隔退避。
-// Why：每次请求返回后 permit 已在 request_single_embedding 内释放，退避不会占用闸门名额。
-async fn request_chunk_with_retry(
+// What：按指定超时与退避策略对单个 embedding 块执行重试。
+// Why：每次请求返回后 permit 已在内层释放，退避不会占用闸门名额。
+async fn request_chunk_with_retry_policy(
     settings: &crate::config::EmbeddingSettings,
     chunk_index: usize,
     input: &str,
+    timeout: Option<Duration>,
+    retry_delays: &[Duration],
 ) -> Result<Vec<f32>, Box<dyn std::error::Error + Send + Sync>> {
-    let attempts = EMBEDDING_RETRY_DELAYS.len() + 1;
-    for (retry, delay) in EMBEDDING_RETRY_DELAYS.iter().enumerate() {
-        match request_single_embedding(settings, input).await {
+    let attempts = retry_delays.len() + 1;
+    for (retry, delay) in retry_delays.iter().enumerate() {
+        match request_single_embedding_with_timeout(settings, input, timeout).await {
             Ok(vector) => return Ok(vector),
             Err(error) if is_permanent(error.as_ref()) => {
                 return Err(permanent_chunk_error(chunk_index, error.as_ref()));
@@ -343,12 +380,12 @@ async fn request_chunk_with_retry(
                     chunk_index + 1,
                     retry + 1
                 );
-                tokio::time::sleep(Duration::from_secs(*delay)).await;
+                tokio::time::sleep(*delay).await;
             }
         }
     }
     // Why：末次失败要带上块序号和总次数向上传播，否则调用方日志只有 provider 原文，无法定位。
-    match request_single_embedding(settings, input).await {
+    match request_single_embedding_with_timeout(settings, input, timeout).await {
         Ok(vector) => Ok(vector),
         Err(error) if is_permanent(error.as_ref()) => {
             Err(permanent_chunk_error(chunk_index, error.as_ref()))
@@ -423,6 +460,14 @@ async fn request_single_embedding(
     settings: &crate::config::EmbeddingSettings,
     input: &str,
 ) -> Result<Vec<f32>, Box<dyn std::error::Error + Send + Sync>> {
+    request_single_embedding_with_timeout(settings, input, None).await
+}
+
+async fn request_single_embedding_with_timeout(
+    settings: &crate::config::EmbeddingSettings,
+    input: &str,
+    timeout: Option<Duration>,
+) -> Result<Vec<f32>, Box<dyn std::error::Error + Send + Sync>> {
     let _permit = EMBED_GATE.acquire().await?;
     // Why：远程模型必须返回配置维度，和 pgvector 表结构保持硬一致。
     let endpoint = provider_endpoint(&settings.api, &settings.api_type)?;
@@ -431,9 +476,11 @@ async fn request_single_embedding(
     } else {
         serde_json::json!({ "model": settings.model, "input": input })
     };
-    let request = http_client(settings.proxy.as_deref())?
-        .post(endpoint)
-        .json(&body);
+    let client = match timeout {
+        Some(timeout) => http_client_with_timeout(settings.proxy.as_deref(), timeout)?,
+        None => http_client(settings.proxy.as_deref())?,
+    };
+    let request = client.post(endpoint).json(&body);
     let request = if settings.key.trim().is_empty() {
         request
     } else {

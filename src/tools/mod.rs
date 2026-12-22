@@ -107,10 +107,21 @@ pub async fn dispatch_init_command(
     Ok(())
 }
 
-pub async fn dispatch_tool_request(
-    context: &ToolContext<'_>,
-    request_args: serde_json::Value,
+// What：在建立数据库连接前校验工具请求外壳及只读检索参数合法性。
+// Why：坏参数或未知工具名应直接本地报错，避免白走一次跨洋数据库连接。
+pub fn validate_tool_request(
+    request_args: &serde_json::Value,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let (tool, args) = parse_tool_envelope(request_args)?;
+    if tool == "search_memory" {
+        search_memory::validate_request_args(args)?;
+    }
+    Ok(())
+}
+
+fn parse_tool_envelope(
+    request_args: &serde_json::Value,
+) -> Result<(&str, &serde_json::Value), Box<dyn std::error::Error>> {
     // Why：工具层统一校验 canonical 外壳，具体工具只需要处理自己的 args。
     let request = request_args
         .as_object()
@@ -130,6 +141,14 @@ pub async fn dispatch_tool_request(
         .get("params")
         .filter(|value| value.is_object())
         .ok_or("字段 params 缺失或不是 object")?;
+    Ok((tool, args))
+}
+
+pub async fn dispatch_tool_request(
+    context: &ToolContext<'_>,
+    request_args: serde_json::Value,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (tool, args) = parse_tool_envelope(&request_args)?;
 
     match tool {
         "backup_memory" => backup_memory::run(context, args).await,

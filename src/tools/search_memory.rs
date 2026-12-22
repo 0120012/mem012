@@ -1,6 +1,9 @@
 // What：承载 search_memory 搜索工具入口。
 // Why：先把工具路由接通，后续查询逻辑集中在独立模块里迭代。
+use std::fmt::Write as _;
+
 use serde::Deserialize;
+use sqlx::Row;
 
 type ToolResult<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -53,33 +56,52 @@ struct SearchCandidate {
     score: f32,
     updated_at: String,
     vector_range: Vec<(usize, usize)>,
+    rerank_document: String,
 }
 
-async fn build_rerank_documents(
-    context: &super::ToolContext<'_>,
-    plan: &SearchPlan,
-    candidates: &[SearchCandidate],
-) -> ToolResult<Vec<String>> {
-    let uuids = candidates.iter().map(|candidate| candidate.memory_uuid.clone()).collect::<Vec<_>>();
-    let rows = sqlx::query_as::<_, (String, String, String, String, String)>(
-        "SELECT title_text, summary_text, keywords_text, content_text, recall_when_text
-         FROM unnest($1::text[]::uuid[]) WITH ORDINALITY AS candidate(memory_uuid, ord)
-         JOIN memory_search_index USING (memory_uuid)
-         WHERE status IN ('active', 'pending') ORDER BY candidate.ord",
-    ).bind(&uuids).fetch_all(context.profile_pool).await?;
-    if rows.len() != candidates.len() {
-        return Err(sqlx::Error::RowNotFound.into());
+fn format_rerank_document(
+    fields: &[String],
+    title: &str,
+    summary: &str,
+    keywords: &str,
+    content: &str,
+    recall_when: &str,
+) -> String {
+    // What：按 plan.fields 顺序与标签格式组装单条候选的重排文档。
+    // Why：在两路召回时直接随查询结果构造，省去独立的跨洋回查 RTT 并保持与原文档逐字节一致。
+    ["title", "summary", "keywords", "content", "recall_when"]
+        .into_iter()
+        .zip([title, summary, keywords, content, recall_when])
+        .filter(|(name, _)| fields.iter().any(|field| field == *name))
+        .map(|(name, text)| format!("[{name}]\n{text}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn format_vector_literal(embedding: &[f32]) -> ToolResult<String> {
+    // What：校验向量有限性并以预分配缓冲序列化为 pgvector 字面量。
+    // Why：避免为每个维度分配临时 String，同时在拼入单往返查询前确保无非有限值。
+    let mut output = String::with_capacity(embedding.len().saturating_mul(12).saturating_add(2));
+    output.push('[');
+    for (index, value) in embedding.iter().enumerate() {
+        if !value.is_finite() {
+            return Err("embedding 向量包含非有限值".into());
+        }
+        if index > 0 {
+            output.push(',');
+        }
+        let _ = write!(&mut output, "{value}");
     }
-    let mut documents = Vec::with_capacity(candidates.len());
-    for (title, summary, keywords, content, recall_when) in rows {
-        let document = ["title", "summary", "keywords", "content", "recall_when"].into_iter()
-            .zip([title, summary, keywords, content, recall_when])
-            .filter(|(name, _)| plan.fields.iter().any(|field| field == *name))
-            .map(|(name, text)| format!("[{name}]\n{text}"))
-            .collect::<Vec<_>>().join("\n");
-        documents.push(document);
-    }
-    Ok(documents)
+    output.push(']');
+    Ok(output)
+}
+
+fn sql_quote_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+pub(crate) fn validate_request_args(args: &serde_json::Value) -> ToolResult<()> {
+    parse_search_request(args).map(|_| ())
 }
 
 struct SearchOutcome {
@@ -140,8 +162,8 @@ pub async fn run(context: &super::ToolContext<'_>, args: &serde_json::Value) -> 
 }
 
 fn parse_search_request(args: &serde_json::Value) -> ToolResult<SearchRequest> {
-    // 1. 按 SearchRequest schema 解析 params；类型不匹配或包含未知字段会被 serde 拒绝。
-    let mut request = serde_json::from_value::<SearchRequest>(args.clone())?;
+    // 1. 按 SearchRequest schema 解析 params；直接借用 Value 反序列化避免整树 clone。
+    let mut request = SearchRequest::deserialize(args)?;
 
     // 2. 规范化 query 的首尾空白。
     request.query = request.query.map(|query| query.trim().to_string());
@@ -276,7 +298,22 @@ async fn search_literal_candidates(
     // What：从 memory_search_index 做第一段字面候选召回。
     // Why：正文和关键词仍消费派生投影，工作态只补齐更新时间与可见性。
     let field_enabled = |name: &str| plan.fields.iter().any(|field| field == name);
-    let rows = sqlx::query_as::<_, (String, String, String, String, Option<String>, Vec<String>, f32, String)>(
+    let rows = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Vec<String>,
+            f32,
+            String,
+            String,
+            String,
+            String,
+        ),
+    >(
         r#"
         WITH query_terms AS (
             SELECT term, '%' || replace(replace(replace(term, E'\\', E'\\\\'), '%', E'\\%'), '_', E'\\_') || '%' AS pattern
@@ -320,7 +357,10 @@ async fn search_literal_candidates(
                 CASE WHEN $4 THEN similarity(keywords_text, $1) ELSE 0 END,
                 CASE WHEN $5 THEN similarity(content_text, $1) ELSE 0 END,
                 CASE WHEN $6 THEN similarity(recall_when_text, $1) ELSE 0 END
-            ) AS score, u.updated_at::text AS updated_at
+            ) AS score, u.updated_at::text AS updated_at,
+            CASE WHEN $4 THEN keywords_text ELSE '' END AS rerank_keywords,
+            CASE WHEN $5 THEN content_text ELSE '' END AS rerank_content,
+            CASE WHEN $6 THEN recall_when_text ELSE '' END AS rerank_recall_when
         FROM scoped JOIN memory_units u ON u.uuid = scoped.memory_uuid AND u.status IN ('active', 'pending')
         WHERE NOT EXISTS (SELECT 1 FROM unnest($7::text[]) AS terms(term) WHERE NOT (
                 ($2 AND title_text ILIKE term)
@@ -368,7 +408,18 @@ async fn search_literal_candidates(
                     matched_fields,
                     score,
                     updated_at,
+                    rerank_keywords,
+                    rerank_content,
+                    rerank_recall_when,
                 )| {
+                    let rerank_document = format_rerank_document(
+                        &plan.fields,
+                        &title_norm,
+                        &summary,
+                        &rerank_keywords,
+                        &rerank_content,
+                        &rerank_recall_when,
+                    );
                     SearchCandidate {
                         memory_uuid,
                         title_norm,
@@ -379,6 +430,7 @@ async fn search_literal_candidates(
                         score,
                         updated_at,
                         vector_range: Vec::new(),
+                        rerank_document,
                     }
                 },
             )
@@ -390,109 +442,110 @@ async fn search_embedding_fallback(
     context: &super::ToolContext<'_>,
     plan: &SearchPlan,
 ) -> ToolResult<SearchOutcome> {
-    // What：独立使用 query 生成向量，并按记忆选择当前索引的候选。
-    // Why：模型请求不持表锁，查询阶段锁表并核对物理代，避免旧向量查询已切换的新表。
+    // What：并发请求 query 向量，并在单次 Simple Query 事务内校验维度、设置 ef_search 与执行 HNSW 召回。
+    // Why：省去前置 read_current_embedding_config 的全表扫描和 ~8 次串行 RTT，使 embedding HTTP 与路线 K 真正重叠。
     let settings = context.embedding_settings.ok_or("embedding 配置缺失")?;
-    let (table_oid, model, dimension, fallback_max_distance) =
-        crate::psql::read_current_embedding_config(context.profile_pool).await?;
-    // Why：不能将文件中的新模型或维度与调用方保留的旧 API 参数混用。
-    if settings.model != model || i32::try_from(settings.dimension).ok() != Some(dimension) {
-        return Err("embedding 调用配置与文件配置不一致，请重新读取配置后重试".into());
+    let dimension = i32::try_from(settings.dimension)
+        .ok()
+        .filter(|value| (1..=2000).contains(value))
+        .ok_or("配置中的 embedding 维度超出范围")?;
+    if settings.model.trim().is_empty()
+        || !(0.0..=2.0).contains(&settings.fallback_max_distance)
+    {
+        return Err("embedding 配置无效".into());
     }
-    let settings = crate::config::EmbeddingSettings {
-        api: settings.api.clone(),
-        api_type: settings.api_type.clone(),
-        key: settings.key.clone(),
-        model,
-        dimension: usize::try_from(dimension)?,
-        fallback_max_distance,
-        proxy: settings.proxy.clone(),
-    };
-    let embedding =
-        crate::provider::embedding::request_embedding(&settings, &plan.semantic_query).await
-        .map_err(|error| -> Box<dyn std::error::Error> { error })?;
-    let vector = format!(
-        "[{}]",
-        embedding
-            .iter()
-            .map(f32::to_string)
-            .collect::<Vec<_>>()
-            .join(",")
-    );
-    let mut tx = context.profile_pool.begin().await?;
-    // What：锁定物理代并将 HNSW 搜索宽度对齐块候选预算。
-    // Why：默认 ef_search 可能小于块预算，合并发送设置避免增加网络往返。
-    sqlx::raw_sql(&format!(
-        "LOCK TABLE memory_embeddings IN ACCESS SHARE MODE; SET LOCAL hnsw.ef_search = {}",
-        CANDIDATE_BUDGET * 4
-    )).execute(&mut *tx).await?;
-    let current_oid: i64 = sqlx::query_scalar("SELECT 'memory_embeddings'::regclass::oid::bigint")
-        .fetch_one(&mut *tx).await?;
-    if current_oid != table_oid {
-        return Err("查询向量生成期间索引已切换，请重试查询".into());
-    }
-    let rows = sqlx::query_as::<_, (String, String, String, String, Option<String>, Vec<String>, f32, String)>(
+    let embedding = crate::provider::embedding::request_embedding_interactive(
+        settings,
+        &plan.semantic_query,
+    )
+    .await
+    .map_err(|error| -> Box<dyn std::error::Error> { error })?;
+    let vector = format_vector_literal(&embedding)?;
+    let model_literal = sql_quote_literal(&settings.model);
+    let field_enabled = |name: &str| plan.fields.iter().any(|field| field == name);
+    let rerank_keywords = if field_enabled("keywords") { "keywords_text" } else { "''::text" };
+    let rerank_content = if field_enabled("content") { "content_text" } else { "''::text" };
+    let rerank_recall_when = if field_enabled("recall_when") { "recall_when_text" } else { "''::text" };
+    let chunk_budget = CANDIDATE_BUDGET * 4;
+    let sql = format!(
         r#"
+        BEGIN READ ONLY;
+        SET LOCAL hnsw.ef_search = {chunk_budget};
+        DO $$ BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_attribute a
+                WHERE a.attrelid = 'memory_embeddings'::regclass
+                  AND a.attname = 'embedding'
+                  AND a.atttypid = 'vector'::regtype
+                  AND NOT a.attisdropped
+                  AND a.atttypmod = {dimension}
+            ) THEN
+                RAISE EXCEPTION 'embedding 配置维度与当前向量表不一致';
+            END IF;
+        END $$;
         WITH scoped AS MATERIALIZED (
-            SELECT e.memory_uuid, u.updated_at, (e.embedding <=> $1::vector) AS distance
+            SELECT e.memory_uuid, u.updated_at, (e.embedding <=> '{vector}'::vector) AS distance
             FROM memory_embeddings e
             JOIN memory_units u ON u.uuid = e.memory_uuid AND u.revision = e.source_revision
-            WHERE e.embedding_model = $2 AND e.embedding_dimension = $3
+            WHERE e.embedding_model = {model_literal} AND e.embedding_dimension = {dimension}
                 AND u.status IN ('active', 'pending')
-            ORDER BY e.embedding <=> $1::vector
-            LIMIT $6
+            ORDER BY e.embedding <=> '{vector}'::vector
+            LIMIT {chunk_budget}
         )
         SELECT memory_uuid::text, title_text, status, summary_text,
-            NULL::text AS content_preview, ARRAY[]::text[] AS matched_fields, (1 - distance)::real AS score, memories.updated_at::text
+            (1 - distance)::real AS score, memories.updated_at::text,
+            {rerank_keywords}, {rerank_content}, {rerank_recall_when}
         FROM (
             SELECT memory_uuid, min(distance) AS distance, max(updated_at) AS updated_at
-            FROM scoped WHERE distance <= $5 GROUP BY memory_uuid
+            FROM scoped WHERE distance <= {max_distance} GROUP BY memory_uuid
         ) memories
         JOIN memory_search_index USING (memory_uuid)
         WHERE status IN ('active', 'pending')
         ORDER BY distance ASC, title_text ASC, memory_uuid ASC
-        LIMIT $4
+        LIMIT {CANDIDATE_BUDGET};
+        COMMIT;
         "#,
-    )
-    .bind(vector)
-    .bind(&settings.model)
-    .bind(settings.dimension as i32)
-    .bind(CANDIDATE_BUDGET)
-    .bind(settings.fallback_max_distance)
-    .bind(CANDIDATE_BUDGET * 4)
-    .fetch_all(&mut *tx)
-    .await?;
-    tx.commit().await?;
+        max_distance = settings.fallback_max_distance,
+    );
+    let rows = sqlx::raw_sql(&sql)
+        .fetch_all(context.profile_pool)
+        .await?;
+    let mut results = Vec::with_capacity(rows.len());
+    for row in rows {
+        let memory_uuid: String = row.try_get(0)?;
+        let title_norm: String = row.try_get(1)?;
+        let status: String = row.try_get(2)?;
+        let summary: String = row.try_get(3)?;
+        let score: f32 = row.try_get(4)?;
+        let updated_at: String = row.try_get(5)?;
+        let keywords: String = row.try_get(6)?;
+        let content: String = row.try_get(7)?;
+        let recall_when: String = row.try_get(8)?;
+        let rerank_document = format_rerank_document(
+            &plan.fields,
+            &title_norm,
+            &summary,
+            &keywords,
+            &content,
+            &recall_when,
+        );
+        results.push(SearchCandidate {
+            memory_uuid,
+            title_norm,
+            status,
+            summary,
+            content_preview: None,
+            matched_fields: Vec::new(),
+            score,
+            updated_at,
+            vector_range: Vec::new(),
+            rerank_document,
+        });
+    }
     Ok(SearchOutcome {
         rerank: false,
         errors: Vec::new(),
-        results: rows
-            .into_iter()
-            .map(
-                |(
-                    memory_uuid,
-                    title_norm,
-                    status,
-                    summary,
-                    content_preview,
-                    matched_fields,
-                    score,
-                    updated_at,
-                )| {
-                    SearchCandidate {
-                        memory_uuid,
-                        title_norm,
-                        status,
-                        summary,
-                        content_preview,
-                        matched_fields,
-                        score,
-                        updated_at,
-                        vector_range: Vec::new(),
-                    }
-                },
-            )
-            .collect(),
+        results,
     })
 }
 
@@ -501,21 +554,18 @@ async fn rerank_candidates(
     plan: &SearchPlan,
     mut outcome: SearchOutcome,
 ) -> ToolResult<SearchOutcome> {
-    // What：调用 rerank provider 重排候选，并按配置阈值过滤。
-    // Why：相关性下限应随配置生效；provider 失败或缺失配置时保留原召回结果。
+    // What：复用召回阶段已按 plan.fields 组装好的重排文档，调用 rerank provider 重排并按阈值过滤。
+    // Why：消除独立回查 DB RTT；provider 失败或缺失配置时保留原召回结果。
     let Some(settings) = context.rerank_settings else {
         eprintln!("search_memory rerank_failed: configuration unavailable");
         outcome.errors.push("rerank_failed");
         return Ok(outcome);
     };
-    let documents = match build_rerank_documents(context, plan, &outcome.results).await {
-        Ok(documents) => documents,
-        Err(_) => {
-            eprintln!("search_memory rerank_failed: evidence preparation failed");
-            outcome.errors.push("rerank_failed");
-            return Ok(outcome);
-        }
-    };
+    let documents = outcome
+        .results
+        .iter()
+        .map(|candidate| candidate.rerank_document.clone())
+        .collect::<Vec<_>>();
     let Ok(ranked) =
         crate::provider::rerank::rerank_text_documents(settings, &plan.semantic_query, &documents)
             .await
@@ -613,7 +663,7 @@ async fn print_search_response(
 mod tests {
     use super::{
         SearchCandidate, SearchTermsPlan, apply_rerank_results, build_semantic_query,
-        parse_search_request,
+        format_rerank_document, format_vector_literal, parse_search_request, sql_quote_literal,
     };
     use crate::provider::rerank::RerankResult;
 
@@ -693,6 +743,22 @@ mod tests {
         assert_eq!(results[1].score, 0.5);
     }
 
+    #[test]
+    fn format_helpers_preserve_document_layout_and_validate_vectors() {
+        let doc = format_rerank_document(
+            &["summary".to_string(), "title".to_string()],
+            "T",
+            "S",
+            "K",
+            "C",
+            "R",
+        );
+        assert_eq!(doc, "[title]\nT\n[summary]\nS");
+        assert_eq!(format_vector_literal(&[0.5, -1.25]).unwrap(), "[0.5,-1.25]");
+        assert!(format_vector_literal(&[0.5, f32::NAN]).is_err());
+        assert_eq!(sql_quote_literal("a'b"), "'a''b'");
+    }
+
     fn test_candidate(title_norm: &str) -> SearchCandidate {
         SearchCandidate {
             memory_uuid: title_norm.to_string(),
@@ -704,6 +770,7 @@ mod tests {
             score: 0.0,
             updated_at: String::new(),
             vector_range: Vec::new(),
+            rerank_document: String::new(),
         }
     }
 }

@@ -3,24 +3,31 @@ use std::time::Duration;
 pub(super) fn http_client(
     proxy: Option<&str>,
 ) -> Result<reqwest::Client, Box<dyn std::error::Error + Send + Sync>> {
-    // What：按规范化代理配置缓存并共享 provider 的 HTTP client。
-    // Why：相同配置复用连接池和 TLS 连接，不同代理保持隔离。
-    // Why：超时取 180s，让故障在 3 分钟内暴露，不再长时间占用 EMBED_GATE 名额。
+    // Why：后台迁移/审批超时取 180s，让故障在 3 分钟内暴露，不再长时间占用 EMBED_GATE 名额。
+    http_client_with_timeout(proxy, Duration::from_secs(180))
+}
+
+pub(super) fn http_client_with_timeout(
+    proxy: Option<&str>,
+    timeout: Duration,
+) -> Result<reqwest::Client, Box<dyn std::error::Error + Send + Sync>> {
+    // What：按规范化代理配置与超时档位缓存并共享 provider 的 HTTP client。
+    // Why：相同配置复用连接池和 TLS 连接，同时让交互式检索与后台批处理超时相互隔离。
     static CLIENTS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<Option<String>, reqwest::Client>>,
+        std::sync::Mutex<std::collections::HashMap<(Option<String>, Duration), reqwest::Client>>,
     > = std::sync::OnceLock::new();
-    let proxy = proxy.map(proxy_url);
+    let key = (proxy.map(proxy_url), timeout);
     let mut clients = CLIENTS.get_or_init(Default::default).lock()
         .map_err(|_| "HTTP client 缓存锁已损坏")?;
-    if let Some(client) = clients.get(&proxy) {
+    if let Some(client) = clients.get(&key) {
         return Ok(client.clone());
     }
-    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(180));
-    if let Some(proxy) = proxy.as_deref() {
+    let mut builder = reqwest::Client::builder().timeout(timeout);
+    if let Some(proxy) = key.0.as_deref() {
         builder = builder.proxy(reqwest::Proxy::all(proxy)?);
     }
     let client = builder.build()?;
-    clients.insert(proxy, client.clone());
+    clients.insert(key, client.clone());
     Ok(client)
 }
 

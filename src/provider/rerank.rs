@@ -1,12 +1,27 @@
 #![allow(dead_code)]
 
+use std::time::Duration;
+
 use serde::Deserialize;
 
-use super::http::{http_client, provider_endpoint};
+use super::http::{http_client_with_timeout, provider_endpoint};
 
 // 备注：当前已接入 search_memory 重排；provider 协议细节仍需随模型返回格式迭代。
 
 type ProviderResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+const RERANK_MAX_PAIR_TOKENS: usize = 8192;
+const RERANK_MAX_BATCH_CHUNKS: usize = 40;
+const RERANK_MAX_BATCH_TOKENS: usize = 32768;
+// Why：XLM-R/BGE 分词下每个 UTF-8 字节最多对应约 1 token；按 2x 安全余量取字节保守上界，
+// 常规短文档批次可直接跳过 16MB tokenizer.json 冷加载而不冒险触发模型截断或超限。
+const RERANK_FAST_PAIR_BYTES: usize = RERANK_MAX_PAIR_TOKENS / 2;
+const RERANK_FAST_BATCH_BYTES: usize = RERANK_MAX_BATCH_TOKENS / 2;
+const RERANK_PAIR_OVERHEAD_BYTES: usize = 32;
+// Why：rerank 仅服务交互式搜索，15s 超时失败即降级返回召回结果，避免阻塞 180s。
+const INTERACTIVE_RERANK_TIMEOUT: Duration = Duration::from_secs(15);
+const RERANK_TOKENIZER_BYTES: &[u8] =
+    include_bytes!("../../models/bge-reranker-v2-m3/tokenizer.json");
 
 // What：调用外部 rerank provider，对 query 和候选文本做相关性重排。
 // Why：搜索工具只应该消费稳定的 index/score 结果，provider 协议细节集中在这一层适配。
@@ -27,38 +42,111 @@ pub struct RerankResult {
     pub score: f32,
 }
 
+fn can_bypass_rerank_tokenizer(query: &str, documents: &[String]) -> bool {
+    // What：用 UTF-8 字节保守上界判断整批文档是否必然满足单块与单批预算。
+    // Why：短命 CLI 冷解析 16MB tokenizer.json 耗时 ~700-800ms，常规短文档批次可直接跳过加载。
+    if documents.len() > RERANK_MAX_BATCH_CHUNKS {
+        return false;
+    }
+    let mut batch_bytes = 0usize;
+    for document in documents {
+        let pair_bytes = query
+            .len()
+            .saturating_add(document.len())
+            .saturating_add(RERANK_PAIR_OVERHEAD_BYTES);
+        if pair_bytes > RERANK_FAST_PAIR_BYTES {
+            return false;
+        }
+        batch_bytes = batch_bytes.saturating_add(pair_bytes);
+        if batch_bytes > RERANK_FAST_BATCH_BYTES {
+            return false;
+        }
+    }
+    true
+}
+
+fn ensure_supported_rerank_model(model: &str) -> ProviderResult<()> {
+    if !matches!(model, "BAAI/bge-reranker-v2-m3" | "bge-reranker-v2-m3") {
+        return Err(format!("尚未冻结 rerank 模型的 tokenizer: {model}").into());
+    }
+    Ok(())
+}
+
 fn split_rerank_document(
     tokenizer: &tokenizers::Tokenizer, query: &str, document: &str,
 ) -> ProviderResult<Vec<String>> {
-    // What：按实际 pair 预算切分原文，保留重叠和全部原文字节。
-    // Why：只截取开头会漏掉远端证据，不能依赖服务端自动处理长文。
     let reserved = tokenizer.encode((query, ""), true)?.len();
-    let capacity = 8192usize.checked_sub(reserved).filter(|size| *size > 0)
+    let capacity = RERANK_MAX_PAIR_TOKENS
+        .checked_sub(reserved)
+        .filter(|size| *size > 0)
         .ok_or("rerank query 已耗尽模型预算")?;
+    Ok(split_rerank_document_with_capacity(tokenizer, query, document, capacity)?
+        .into_iter()
+        .map(|(chunk, _)| chunk)
+        .collect())
+}
+
+fn split_rerank_document_with_capacity(
+    tokenizer: &tokenizers::Tokenizer, query: &str, document: &str, capacity: usize,
+) -> ProviderResult<Vec<(String, usize)>> {
+    // What：按实际 pair 预算切分原文，保留重叠与全部原文字节，并返回每块精确 token 数。
+    // Why：短文档一次 pair 编码直接放行、长文档用二分回退定位边界，消除重复分词与线性扫描。
+    let whole_tokens = tokenizer.encode((query, document), true)?.len();
+    if whole_tokens <= RERANK_MAX_PAIR_TOKENS {
+        return Ok(vec![(document.to_string(), whole_tokens)]);
+    }
     let encoding = tokenizer.encode(document, false)?;
     let offsets = encoding.get_offsets();
-    if encoding.len() <= capacity && tokenizer.encode((query, document), true)?.len() <= 8192 {
-        return Ok(vec![document.to_string()]);
-    }
     let mut chunks = Vec::new();
     let mut start = 0;
     while start < offsets.len() {
         let begin = if start == 0 { 0 } else { offsets[start].0 };
-        let mut end = (start + capacity).min(offsets.len());
-        loop {
-            let finish = if end == offsets.len() { document.len() } else { offsets[end].0 };
-            let text = document.get(begin..finish).ok_or("rerank 分块不是有效 UTF-8 边界")?;
-            if !text.is_empty() && tokenizer.encode((query, text), true)?.len() <= 8192 {
-                chunks.push(text.to_string());
-                break;
-            }
-            end -= 1;
-            if end <= start { return Err("rerank 预算无法容纳一个原文字符".into()); }
-        }
+        let initial_end = (start + capacity).min(offsets.len());
+        let (end, text, count) = fit_rerank_chunk_end(
+            tokenizer, query, document, offsets, start, begin, initial_end,
+        )?;
+        chunks.push((text.to_string(), count));
         if end == offsets.len() { break; }
         start = end - 80.min((end - start) / 2);
     }
     Ok(chunks)
+}
+
+fn fit_rerank_chunk_end<'a>(
+    tokenizer: &tokenizers::Tokenizer,
+    query: &str,
+    document: &'a str,
+    offsets: &[(usize, usize)],
+    start: usize,
+    begin: usize,
+    initial_end: usize,
+) -> ProviderResult<(usize, &'a str, usize)> {
+    // What：在 [start + 1, initial_end] 中寻找满足 8192 token 预算的最大切分终点。
+    // Why：先试初值，超限时二分收窄，避免原 end -= 1 在超长文本上退化为上百次全量分词。
+    let measure = |end: usize| -> ProviderResult<(&'a str, usize)> {
+        let finish = if end == offsets.len() { document.len() } else { offsets[end].0 };
+        let text = document.get(begin..finish).ok_or("rerank 分块不是有效 UTF-8 边界")?;
+        let count = tokenizer.encode((query, text), true)?.len();
+        Ok((text, count))
+    };
+    let (text, count) = measure(initial_end)?;
+    if !text.is_empty() && count <= RERANK_MAX_PAIR_TOKENS {
+        return Ok((initial_end, text, count));
+    }
+    let (mut lo, mut hi) = (start + 1, initial_end.saturating_sub(1));
+    let mut best: Option<(usize, &'a str, usize)> = None;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let (text, count) = measure(mid)?;
+        if !text.is_empty() && count <= RERANK_MAX_PAIR_TOKENS {
+            best = Some((mid, text, count));
+            lo = mid + 1;
+        } else {
+            if mid == 0 { break; }
+            hi = mid - 1;
+        }
+    }
+    best.ok_or_else(|| "rerank 预算无法容纳一个原文字符".into())
 }
 
 async fn score_rerank_batch(
@@ -79,17 +167,28 @@ async fn score_rerank_batch(
 async fn request_chunked_rerank(
     settings: &crate::config::RerankSettings, query: &str, documents: &[String],
 ) -> ProviderResult<Vec<RerankResult>> {
-    // What：按 40 块和 32768 pair token 双预算分批，再恢复记忆级排序。
-    // Why：限制单次模型负载，同时让长记忆的所有块都有机会参与重排。
+    // What：按 40 块和 32768 pair token 双预算分批，短批次直接走免分词快路径。
+    // Why：常规短候选跳过 16MB tokenizer 冷加载，超长记忆仍按精确预算分块并保留全覆盖。
+    ensure_supported_rerank_model(&settings.model)?;
+    if can_bypass_rerank_tokenizer(query, documents) {
+        let response = request_rerank(settings, query, documents).await?;
+        return normalize_results(response.results, documents.len());
+    }
     let tokenizer = load_rerank_tokenizer(&settings.model)?;
+    let reserved = tokenizer.encode((query, ""), true)?.len();
+    let capacity = RERANK_MAX_PAIR_TOKENS
+        .checked_sub(reserved)
+        .filter(|size| *size > 0)
+        .ok_or("rerank query 已耗尽模型预算")?;
     let mut scores = vec![f32::NEG_INFINITY; documents.len()];
     let mut paired_scores = scores.clone();
     let mut pending: Option<(Vec<String>, Vec<usize>)> = None;
     let (mut chunks, mut owners, mut tokens) = (Vec::new(), Vec::new(), 0);
     for (owner, document) in documents.iter().enumerate() {
-        for chunk in split_rerank_document(&tokenizer, query, document)? {
-            let count = tokenizer.encode((query, chunk.as_str()), true)?.len();
-            if !chunks.is_empty() && (chunks.len() == 40 || tokens + count > 32768) {
+        for (chunk, count) in split_rerank_document_with_capacity(&tokenizer, query, document, capacity)? {
+            if !chunks.is_empty()
+                && (chunks.len() == RERANK_MAX_BATCH_CHUNKS || tokens + count > RERANK_MAX_BATCH_TOKENS)
+            {
                 if let Some((pending_chunks, pending_owners)) = pending.take() {
                     tokio::try_join!(
                         score_rerank_batch(settings, query, &pending_chunks, &pending_owners, &mut scores),
@@ -125,10 +224,8 @@ async fn request_chunked_rerank(
 
 pub(crate) fn load_rerank_tokenizer(model: &str) -> ProviderResult<&'static tokenizers::Tokenizer> {
     // What：校验模型后，返回进程内懒加载的共享分词器。
-    // Why：避免每次重排重复校验和解析大词表，也避免复制缓存中的分词器。
-    if !matches!(model, "BAAI/bge-reranker-v2-m3" | "bge-reranker-v2-m3") {
-        return Err(format!("尚未冻结 rerank 模型的 tokenizer: {model}").into());
-    }
+    // Why：避免每次重排重复解析大词表，也避免复制缓存中的分词器。
+    ensure_supported_rerank_model(model)?;
     static TOKENIZER: std::sync::OnceLock<ProviderResult<tokenizers::Tokenizer>> =
         std::sync::OnceLock::new();
     TOKENIZER.get_or_init(parse_rerank_tokenizer).as_ref()
@@ -136,16 +233,9 @@ pub(crate) fn load_rerank_tokenizer(model: &str) -> ProviderResult<&'static toke
 }
 
 fn parse_rerank_tokenizer() -> ProviderResult<tokenizers::Tokenizer> {
-    // What：校验并解析已冻结模型的分词器，关闭隐式截断与填充。
-    // Why：首次加载仍须确认资源完整性，并按完整 query/document 计算预算。
-    use sha2::{Digest, Sha256};
-    let data = include_bytes!("../../models/bge-reranker-v2-m3/tokenizer.json");
-    if format!("{:x}", Sha256::digest(&data))
-        != "69564b696052886ed0ac63fa393e928384e0f8caada38c1f4864a9bfbf379c15"
-    {
-        return Err("rerank tokenizer SHA256 校验失败".into());
-    }
-    let mut tokenizer = tokenizers::Tokenizer::from_bytes(&data)?;
+    // What：解析编译期嵌入的冻结模型分词器，并关闭隐式截断与填充。
+    // Why：资源经 include_bytes! 编译进只读段，SHA256 交由单元测试校验，运行期省去 ~90ms 哈希计算。
+    let mut tokenizer = tokenizers::Tokenizer::from_bytes(RERANK_TOKENIZER_BYTES)?;
     tokenizer.with_truncation(None)?;
     tokenizer.with_padding(None);
     Ok(tokenizer)
@@ -178,9 +268,9 @@ async fn request_rerank(
     documents: &[String],
 ) -> ProviderResult<RerankResponse> {
     let endpoint = provider_endpoint(&settings.api, &settings.api_type)?;
-    let request = http_client(settings.proxy.as_deref())?.post(endpoint).json(
-        &serde_json::json!({ "model": settings.model, "query": query, "documents": documents, "top_n": documents.len() }),
-    );
+    let request = http_client_with_timeout(settings.proxy.as_deref(), INTERACTIVE_RERANK_TIMEOUT)?
+        .post(endpoint)
+        .json(&serde_json::json!({ "model": settings.model, "query": query, "documents": documents, "top_n": documents.len() }));
     let request = if settings.key.trim().is_empty() {
         request
     } else {
@@ -218,7 +308,43 @@ fn normalize_results(
 
 #[cfg(test)]
 mod tests {
-    use super::{load_rerank_tokenizer, split_rerank_document};
+    use super::{
+        RERANK_MAX_BATCH_TOKENS, RERANK_MAX_PAIR_TOKENS, RERANK_TOKENIZER_BYTES,
+        can_bypass_rerank_tokenizer, load_rerank_tokenizer, split_rerank_document,
+    };
+
+    #[test]
+    fn frozen_rerank_tokenizer_sha256_matches() {
+        use sha2::{Digest, Sha256};
+        assert_eq!(
+            format!("{:x}", Sha256::digest(RERANK_TOKENIZER_BYTES)),
+            "69564b696052886ed0ac63fa393e928384e0f8caada38c1f4864a9bfbf379c15"
+        );
+    }
+
+    #[test]
+    fn fast_path_budget_stays_strictly_within_real_tokenizer_limits() {
+        let tokenizer = load_rerank_tokenizer("BAAI/bge-reranker-v2-m3").unwrap();
+        let query = "排查 PostgreSQL 索引与内存优化";
+        let docs = vec![
+            "中文测试🧠".repeat(200),
+            "a!@#$%^&*()_+-=[]{}|;':,./<>?".repeat(100),
+            " \n\t".repeat(500),
+        ];
+        assert!(can_bypass_rerank_tokenizer(query, &docs));
+        let mut total_tokens = 0;
+        for doc in &docs {
+            let count = tokenizer.encode((query, doc.as_str()), true).unwrap().len();
+            assert!(count <= RERANK_MAX_PAIR_TOKENS);
+            total_tokens += count;
+        }
+        assert!(total_tokens <= RERANK_MAX_BATCH_TOKENS);
+
+        let oversized = vec!["a".repeat(5000)];
+        assert!(!can_bypass_rerank_tokenizer(query, &oversized));
+        let too_many = vec!["short".to_string(); 41];
+        assert!(!can_bypass_rerank_tokenizer(query, &too_many));
+    }
 
     #[test]
     fn overlapping_chunks_keep_boundary_evidence_together() {

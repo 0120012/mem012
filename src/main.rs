@@ -22,8 +22,9 @@ struct CliArgs {
     auth_token: Option<String>,
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+// What：同步解析参数与配置，再按运行模式选择多线程（server）或单线程（CLI）异步运行时。
+// Why：短命 CLI 无需拉起全核线程池，参数或配置错误也能在创建运行时与跨洋建连前立即退出。
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let raw_args = std::env::args().skip(1).collect::<Vec<_>>();
     if raw_args == ["--version"] || raw_args == ["-v"] {
         println!("mem012 {}", env!("CARGO_PKG_VERSION"));
@@ -46,14 +47,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let cli_args = parse::parse_cli_args()?;
 
-    // Why：server 是常驻 HTTP 模式，不应继续要求 profile 和 --args 这些单次 CLI 参数。
+    // Why：server 是常驻 HTTP 模式，需要多线程运行时；其余短命 CLI 使用单线程运行时即可。
     if cli_args.command.as_deref() == Some("server") {
         let address = config.server_addr();
-        server::app_run(address, &config, config.cleanup_sweep_interval_minutes()).await;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(server::app_run(
+            address,
+            &config,
+            config.cleanup_sweep_interval_minutes(),
+        ));
         return Ok(());
     }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(run_cli_async(&config, &cli_args))
+}
+
+// What：在单线程运行时内执行非 server 的短命 CLI 命令。
+// Why：把建连、工具调用和优雅关闭统一收口，与多线程 server 入口解耦。
+async fn run_cli_async(
+    config: &config::Config,
+    cli_args: &CliArgs,
+) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(create_profile) = cli_args.create_profile.as_deref() {
-        tools::dispatch_create_profile_command(&config, create_profile, cli_args.target.as_deref())
+        tools::dispatch_create_profile_command(config, create_profile, cli_args.target.as_deref())
             .await?;
         return Ok(());
     }
@@ -73,11 +94,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let database_url = config
         .database_url(profile)
         .ok_or("未找到指定 profile")?;
-    let prepared_command = prepare_profile_command(&config, &cli_args)?;
-    // What：CLI 复用单连接池，并将获取连接的等待上限设为 8 秒。
-    // Why：短命 CLI 的并发召回应共用连接，避免额外跨洋建连。
+    let prepared_command = prepare_profile_command(config, cli_args)?;
+    // What：CLI 复用单连接池、关闭借前探活，并将获取连接的等待上限设为 8 秒。
+    // Why：短命 CLI 刚建连即刻执行，关闭 test_before_acquire 可省去每次查询前额外 1 次跨洋 PING RTT。
     let pool_options = sqlx::postgres::PgPoolOptions::new()
         .max_connections(1)
+        .test_before_acquire(false)
         .acquire_timeout(Duration::from_secs(8));
     // What：CLI 初次建连失败后立即重试一次。
     // Why：重试限定在工具执行前，避免重放已经开始执行的写入命令。
@@ -85,7 +107,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(pool) => pool,
         Err(_) => pool_options.connect(database_url).await?,
     };
-    let result = run_profile_command(&config, profile, &profile_pool, prepared_command).await;
+    let result = run_profile_command(config, profile, &profile_pool, prepared_command).await;
     // Why：退出前优雅关闭连接池并发送 Terminate，避免 PgBouncer/PG 因 client unexpected eof 销毁可复用热连接。
     profile_pool.close().await;
     result
@@ -129,6 +151,7 @@ fn prepare_profile_command(
 
     let args_json = cli_args.args_json.as_deref().ok_or("缺少参数: --args")?;
     let request_args = parse::parse_args_json(args_json)?;
+    tools::validate_tool_request(&request_args)?;
     let tool = request_args.get("tool").and_then(serde_json::Value::as_str);
     let raw_api_addr = config.client_base_url().unwrap_or(config.server_addr());
     let api_base_url = if tool == Some("create_memory") {
