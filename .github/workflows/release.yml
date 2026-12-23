@@ -33,7 +33,6 @@ jobs:
         shell: bash
         env:
           VERSION: ${{ inputs.version }}
-          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           VERSION="${VERSION#"${VERSION%%[![:space:]]*}"}"
           VERSION="${VERSION%"${VERSION##*[![:space:]]}"}"
@@ -43,13 +42,6 @@ jobs:
             exit 1
           fi
           SOURCE_SHA=$(git rev-parse HEAD)
-          if [[ "$DRY_RUN" != "true" ]]; then
-            if ! git fetch --no-tags origin "refs/tags/v$VERSION"; then
-              echo "Could not fetch existing release tag v$VERSION" >&2
-              exit 1
-            fi
-            SOURCE_SHA=$(git rev-parse 'FETCH_HEAD^{commit}')
-          fi
           PACKAGE_VERSION=$(git show "$SOURCE_SHA:Cargo.toml" | sed -n 's/^version = "\([^"]*\)"/\1/p')
           if [[ "$VERSION" != "$PACKAGE_VERSION" ]]; then
             echo "Version must match Cargo.toml ($PACKAGE_VERSION)" >&2
@@ -120,7 +112,7 @@ jobs:
       - uses: actions/download-artifact@v7
         with:
           path: release
-      - name: Publish release for an existing tag
+      - name: Publish release and create tag if needed
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -129,13 +121,14 @@ jobs:
           SOURCE_SHA: ${{ needs.validate.outputs.source_sha }}
           PREVIOUS_RELEASE_TAG: ${{ inputs.previous_release_tag }}
         run: |
-          TAG_SHA=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)
-          if [[ "$TAG_SHA" != "$SOURCE_SHA" ]]; then
-            echo "Release tag $TAG does not match build commit $SOURCE_SHA" >&2
-            exit 1
+          if TAG_SHA=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha 2>/dev/null); then
+            if [[ "$TAG_SHA" != "$SOURCE_SHA" ]]; then
+              echo "Existing release tag $TAG does not match build commit $SOURCE_SHA" >&2
+              exit 1
+            fi
           fi
           notes_args=(--generate-notes)
           if [[ -n "$PREVIOUS_RELEASE_TAG" ]]; then
             notes_args+=(--notes-start-tag "$PREVIOUS_RELEASE_TAG")
           fi
-          gh release create --repo "$GITHUB_REPOSITORY" --title "mem012 v$VERSION" --verify-tag "${notes_args[@]}" -- "$TAG" release/*/*.zip
+          gh release create --repo "$GITHUB_REPOSITORY" --title "mem012 v$VERSION" --target "$SOURCE_SHA" "${notes_args[@]}" -- "$TAG" release/*/*.zip
