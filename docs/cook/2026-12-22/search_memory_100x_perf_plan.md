@@ -80,11 +80,12 @@ Rerank:                                  [免分词快路径/单次分词 + 仅�
   - 5,000 条 × ~2,500 字符临时样本实测：2 字中文词因无可用 trigram 走 Seq Scan（新 SQL `364.7 ms` vs 旧 SQL `413.8 ms`）；当前规模下无需改造 PG 镜像，若未来单库超数千条长文且高频查 1~2 字中文，可在 Phase 4 常驻服务层引入内存索引或为 PG 镜像集成 `pg_bigm`。
 
 ### Phase 3：Rerank 载荷裁剪与流水线并发（`src/tools/search_memory.rs`, `src/provider/rerank.rs`，依赖门禁 C）
-- [ ] **3.1 接通 `vector_range` 与关键词证据窗口**
-  - 向量路从 `memory_embeddings` 返回命中块的 `content_start_byte..content_end_byte` 与 `title_path`，填充 `SearchCandidate.vector_range`。
-  - 对超长正文，仅截取命中块/关键词上下文窗口参与 Rerank，将发送给远程 Cross-Encoder 的总 token 数压缩 5x–20x。
-- [ ] **3.2 分批重排流水线化**
-  - 将 `request_chunked_rerank` 的双批硬同步（`pending` + `tokio::try_join!`）改为有界流式并发（`futures_util::stream::buffer_unordered`），消除批次间等待空洞。
+- [x] **3.1 接通 `vector_range` 与关键词证据窗口**
+  - 向量路 `search_embedding_fallback` 在单次 1 RTT 聚合查询中通过 `array_agg(... ORDER BY distance ASC, chunk_index ASC)[1:3]` 带回命中块的 `content_start_byte`、`content_end_byte` 与 `title_path`，填充 `SearchCandidate.vector_range`；`merge_recalls` 合并去重 `vector_range`。
+  - 重排文档组装推迟至 `merge_recalls` 之后（仅在触发 `rerank_candidates` 时执行），确保 K+V 双命中候选共享 `vector_range`；短文（≤ 3000 B）原文直通，超长正文（> 3000 B）通过 Unicode 安全的 `LowerTextIndex` 与三级窗口裁剪（`vector_range`+`title_path` → `include`/`query` 关键词窗 → 1200 B 头部兜底）控制在 ~3000 B 内，稳定落入免分词快路径。
+- [x] **3.2 分批重排流水线化与免分词多批快打包**
+  - 将 `can_bypass_rerank_tokenizer` 升级为 `fast_pack_rerank_batches`（`Cow::Borrowed` 零拷贝）：只要每篇 pair ≤ 4096 B，即便超过 40 篇或总量超过 16 KB 也直接免分词贪心分批，彻底跳过 16 MB Tokenizer 冷解析。
+  - 用 `futures_util::stream::buffer_unordered(4)` 替换 `pending` + `paired_scores` + `tokio::try_join!` 双批硬同步屏障，消除批次间等待空洞。
 
 ### Phase 4：架构级常驻复用与缓存（冲刺端到端 100x，依赖门禁 D）
 - [ ] **4.1 复用常驻 `mem012 server` / 本机 Daemon 执行 `search_memory`**

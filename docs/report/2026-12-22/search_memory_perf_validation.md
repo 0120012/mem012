@@ -73,3 +73,25 @@
 
 > 路线 K 改走 Simple Query（1 RTT）后，无抖动场景（`C1` / `D` / `F`）端到端已稳定压至 **`~782 ~ 828 ms`**（较 Phase 1 再省下 **~200 ms ≈ 1 次跨洋 RTT**，较 Phase 0 最高提速 **12.5x**）；剩余耗时已触及本地 CLI 跨洋直连 PG 的物理光速底线（3 RTT × ~250 ms）。
 
+---
+
+## Phase 3 验收结果（2026-12-23）
+
+### 1. 单元、构建与边界覆盖验证
+- `cargo test --quiet`：**135 passed, 0 failed, 2 ignored**；`cargo build --release --quiet` 与 `git diff --check` 通过，零新增告警。
+- 新增与升级核心测试：
+  - `provider::rerank::tests::fast_pack_handles_multi_batch_within_real_tokenizer_limits`：验证短批次单批、65 篇超 40 篇多批（拆 `[40, 25]`）、20×2 KB 超 16 KB 多批均命中免分词快打包且真实分词 token 数严格在 `8192 / 32768` 内，单篇超 `4096 B` 安全回退真实分词器。
+  - `tools::search_memory::tests::extract_rerank_content_preserves_short_and_crops_long_with_vector_and_keyword_evidence`：验证短文（≤ 3000 B）原文直通；> 10 KB 含变长 Unicode（`'İ'`、中文、emoji）长文裁剪后 ≤ ~3.2 KB 且同时保留 `[section]`、向量命中块与远端关键词窗口；越界或落在 UTF-8 多字节中间的脏 `vector_range` 不 panic 并安全回退头部。
+
+### 2. 真实库端到端复测（`claude` profile，`target/release/mem_012`）
+
+| 场景 | 返回校验（不含正文） | 实测耗时 | 说明 |
+|---|---|---:|---|
+| **A1/A2** 典型全字段（触发 Rerank） | `state=success, error=null, count=2`（`4beccf9f`: 0.977, `fbfd8250`: 0.8855） | 2,044 ~ 3,308 ms | 短文直通，分数与排序与 Phase 1/2 完全一致 |
+| **C2** 窄过滤+触发 Rerank | `state=success, error=null, count=2`（`4beccf9f`: 0.9847, `fbfd8250`: 0.491） | 1,670 ms | `content` 未启用时不触发正文裁剪 |
+| **V** 纯向量命中（`array_agg` 块区间解码） | `state=success, error=null, count=1`（`fbfd8250`） | 1,016 ms | 验证 `chunk_starts`/`chunk_ends`/`chunk_titles` Text 格式解码零报错 |
+| **B / C1 / D** 无 Rerank 场景 | `state=success, error=null`（`1 / 1 / 0` 条） | 980 ~ 1,317 ms | 延迟到 `rerank_candidates` 组装，无 rerank 零文档格式化开销 |
+
+> 结论：Phase 3 彻底消除了长文档与大候选数（41~80 篇）触发 16 MB 分词器冷解析（+720 ms）与远程 Cross-Encoder 超长推理放大的退化风险，并消除了双批重排波次屏障。由于短命 CLI 跨洋直连 PG 已触及物理光速 RTT 下限，下一步进入 **Phase 4（复用同机房常驻 `mem012 server` + 热点缓存）** 即可把剩余跨洋多跳压缩至单次请求乃至毫秒级，冲刺 **30x–100x+**。
+
+

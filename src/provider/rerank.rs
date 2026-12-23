@@ -1,7 +1,9 @@
 #![allow(dead_code)]
 
+use std::borrow::Cow;
 use std::time::Duration;
 
+use futures_util::{StreamExt, TryStreamExt, stream};
 use serde::Deserialize;
 
 use super::http::{http_client_with_timeout, provider_endpoint};
@@ -13,6 +15,8 @@ type ProviderResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const RERANK_MAX_PAIR_TOKENS: usize = 8192;
 const RERANK_MAX_BATCH_CHUNKS: usize = 40;
 const RERANK_MAX_BATCH_TOKENS: usize = 32768;
+// Why：与 embedding 并发度保持一致，用有界流式并发消除双批波次屏障。
+const RERANK_BATCH_CONCURRENCY: usize = 4;
 // Why：XLM-R/BGE 分词下每个 UTF-8 字节最多对应约 1 token；按 2x 安全余量取字节保守上界，
 // 常规短文档批次可直接跳过 16MB tokenizer.json 冷加载而不冒险触发模型截断或超限。
 const RERANK_FAST_PAIR_BYTES: usize = RERANK_MAX_PAIR_TOKENS / 2;
@@ -42,27 +46,86 @@ pub struct RerankResult {
     pub score: f32,
 }
 
-fn can_bypass_rerank_tokenizer(query: &str, documents: &[String]) -> bool {
-    // What：用 UTF-8 字节保守上界判断整批文档是否必然满足单块与单批预算。
-    // Why：短命 CLI 冷解析 16MB tokenizer.json 耗时 ~700-800ms，常规短文档批次可直接跳过加载。
-    if documents.len() > RERANK_MAX_BATCH_CHUNKS {
-        return false;
-    }
+struct RerankBatch<'a> {
+    chunks: Vec<Cow<'a, str>>,
+    owners: Vec<usize>,
+}
+
+fn fast_pack_rerank_batches<'a>(
+    query: &str,
+    documents: &'a [String],
+) -> Option<Vec<RerankBatch<'a>>> {
+    // What：当每篇文档均落入单 pair 字节安全上界时，免分词直接按 (<=40 篇, <=16KB) 贪心分批。
+    // Why：即使候选超过 40 篇或总量超过 16KB，只要无需单篇切块就能彻底跳过 16MB tokenizer 冷解析。
+    let mut batches = Vec::new();
+    let mut chunks = Vec::new();
+    let mut owners = Vec::new();
     let mut batch_bytes = 0usize;
-    for document in documents {
+    for (owner, document) in documents.iter().enumerate() {
         let pair_bytes = query
             .len()
             .saturating_add(document.len())
             .saturating_add(RERANK_PAIR_OVERHEAD_BYTES);
         if pair_bytes > RERANK_FAST_PAIR_BYTES {
-            return false;
+            return None;
         }
+        if !chunks.is_empty()
+            && (chunks.len() == RERANK_MAX_BATCH_CHUNKS
+                || batch_bytes.saturating_add(pair_bytes) > RERANK_FAST_BATCH_BYTES)
+        {
+            batches.push(RerankBatch {
+                chunks: std::mem::take(&mut chunks),
+                owners: std::mem::take(&mut owners),
+            });
+            batch_bytes = 0;
+        }
+        chunks.push(Cow::Borrowed(document.as_str()));
+        owners.push(owner);
         batch_bytes = batch_bytes.saturating_add(pair_bytes);
-        if batch_bytes > RERANK_FAST_BATCH_BYTES {
-            return false;
+    }
+    if !chunks.is_empty() {
+        batches.push(RerankBatch { chunks, owners });
+    }
+    Some(batches)
+}
+
+fn tokenize_rerank_batches<'a>(
+    tokenizer: &tokenizers::Tokenizer,
+    query: &str,
+    documents: &'a [String],
+) -> ProviderResult<Vec<RerankBatch<'a>>> {
+    // What：对含超长文档的候选集按精确 pair token 预算切块并打包批次。
+    // Why：单篇超过字节安全上界时必须使用真实分词器保证全覆盖且不越过 8192/32768 窗口。
+    let reserved = tokenizer.encode((query, ""), true)?.len();
+    let capacity = RERANK_MAX_PAIR_TOKENS
+        .checked_sub(reserved)
+        .filter(|size| *size > 0)
+        .ok_or("rerank query 已耗尽模型预算")?;
+    let mut batches = Vec::new();
+    let mut chunks = Vec::new();
+    let mut owners = Vec::new();
+    let mut tokens = 0usize;
+    for (owner, document) in documents.iter().enumerate() {
+        for (chunk, count) in split_rerank_document_with_capacity(tokenizer, query, document, capacity)? {
+            if !chunks.is_empty()
+                && (chunks.len() == RERANK_MAX_BATCH_CHUNKS
+                    || tokens + count > RERANK_MAX_BATCH_TOKENS)
+            {
+                batches.push(RerankBatch {
+                    chunks: std::mem::take(&mut chunks),
+                    owners: std::mem::take(&mut owners),
+                });
+                tokens = 0;
+            }
+            chunks.push(Cow::Owned(chunk));
+            owners.push(owner);
+            tokens += count;
         }
     }
-    true
+    if !chunks.is_empty() {
+        batches.push(RerankBatch { chunks, owners });
+    }
+    Ok(batches)
 }
 
 fn ensure_supported_rerank_model(model: &str) -> ProviderResult<()> {
@@ -150,74 +213,53 @@ fn fit_rerank_chunk_end<'a>(
 }
 
 async fn score_rerank_batch(
-    settings: &crate::config::RerankSettings, query: &str, chunks: &[String],
-    owners: &[usize], scores: &mut [f32],
-) -> ProviderResult<()> {
-    // What：校验一批块的完整评分，并映射回原记忆累计最高分。
-    // Why：块索引属于当前请求，不能直接当作候选记忆索引返回。
-    debug_assert_eq!(chunks.len(), owners.len());
-    let response = request_rerank(settings, query, chunks).await?;
-    for result in normalize_results(response.results, chunks.len())? {
-        let score = &mut scores[owners[result.index]];
-        *score = score.max(result.score);
-    }
-    Ok(())
+    settings: &crate::config::RerankSettings,
+    query: &str,
+    batch: RerankBatch<'_>,
+) -> ProviderResult<Vec<(usize, f32)>> {
+    // What：校验一批块的完整评分，并映射为 (原记忆索引, 分数) 列表。
+    // Why：返回独立归并结果便于流式并发执行，无需共享可变分数数组或手写双批屏障。
+    debug_assert_eq!(batch.chunks.len(), batch.owners.len());
+    let response = request_rerank(settings, query, &batch.chunks).await?;
+    let normalized = normalize_results(response.results, batch.chunks.len())?;
+    Ok(normalized
+        .into_iter()
+        .map(|result| (batch.owners[result.index], result.score))
+        .collect())
 }
 
 async fn request_chunked_rerank(
-    settings: &crate::config::RerankSettings, query: &str, documents: &[String],
+    settings: &crate::config::RerankSettings,
+    query: &str,
+    documents: &[String],
 ) -> ProviderResult<Vec<RerankResult>> {
-    // What：按 40 块和 32768 pair token 双预算分批，短批次直接走免分词快路径。
-    // Why：常规短候选跳过 16MB tokenizer 冷加载，超长记忆仍按精确预算分块并保留全覆盖。
+    // What：优先免分词快打包，超长文档再按精确预算分块，并以有界流式并发向 provider 评分。
+    // Why：消除双批波次等待空洞，同时在 1-80 篇常规候选上跳过 16MB tokenizer 冷解析。
     ensure_supported_rerank_model(&settings.model)?;
-    if can_bypass_rerank_tokenizer(query, documents) {
-        let response = request_rerank(settings, query, documents).await?;
-        return normalize_results(response.results, documents.len());
-    }
-    let tokenizer = load_rerank_tokenizer(&settings.model)?;
-    let reserved = tokenizer.encode((query, ""), true)?.len();
-    let capacity = RERANK_MAX_PAIR_TOKENS
-        .checked_sub(reserved)
-        .filter(|size| *size > 0)
-        .ok_or("rerank query 已耗尽模型预算")?;
+    let batches = match fast_pack_rerank_batches(query, documents) {
+        Some(batches) => batches,
+        None => {
+            let tokenizer = load_rerank_tokenizer(&settings.model)?;
+            tokenize_rerank_batches(tokenizer, query, documents)?
+        }
+    };
     let mut scores = vec![f32::NEG_INFINITY; documents.len()];
-    let mut paired_scores = scores.clone();
-    let mut pending: Option<(Vec<String>, Vec<usize>)> = None;
-    let (mut chunks, mut owners, mut tokens) = (Vec::new(), Vec::new(), 0);
-    for (owner, document) in documents.iter().enumerate() {
-        for (chunk, count) in split_rerank_document_with_capacity(&tokenizer, query, document, capacity)? {
-            if !chunks.is_empty()
-                && (chunks.len() == RERANK_MAX_BATCH_CHUNKS || tokens + count > RERANK_MAX_BATCH_TOKENS)
-            {
-                if let Some((pending_chunks, pending_owners)) = pending.take() {
-                    tokio::try_join!(
-                        score_rerank_batch(settings, query, &pending_chunks, &pending_owners, &mut scores),
-                        score_rerank_batch(settings, query, &chunks, &owners, &mut paired_scores),
-                    )?;
-                    chunks.clear();
-                    owners.clear();
-                } else {
-                    pending = Some((std::mem::take(&mut chunks), std::mem::take(&mut owners)));
-                }
-                tokens = 0;
-            }
-            chunks.push(chunk); owners.push(owner); tokens += count;
+    let batch_scores: Vec<Vec<(usize, f32)>> = stream::iter(batches)
+        .map(|batch| score_rerank_batch(settings, query, batch))
+        .buffer_unordered(RERANK_BATCH_CONCURRENCY)
+        .try_collect()
+        .await?;
+    for entries in batch_scores {
+        for (owner, score) in entries {
+            scores[owner] = scores[owner].max(score);
         }
     }
-    if let Some((pending_chunks, pending_owners)) = pending {
-        tokio::try_join!(
-            score_rerank_batch(settings, query, &pending_chunks, &pending_owners, &mut scores),
-            score_rerank_batch(settings, query, &chunks, &owners, &mut paired_scores),
-        )?;
-    } else if !chunks.is_empty() {
-        score_rerank_batch(settings, query, &chunks, &owners, &mut scores).await?;
-    }
-    for (score, paired_score) in scores.iter_mut().zip(paired_scores) {
-        *score = score.max(paired_score);
-    }
     debug_assert!(scores.iter().all(|score| score.is_finite()));
-    let mut results = scores.into_iter().enumerate()
-        .map(|(index, score)| RerankResult { index, score }).collect::<Vec<_>>();
+    let mut results = scores
+        .into_iter()
+        .enumerate()
+        .map(|(index, score)| RerankResult { index, score })
+        .collect::<Vec<_>>();
     results.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.index.cmp(&b.index)));
     Ok(results)
 }
@@ -265,7 +307,7 @@ fn validate_query(query: &str) -> ProviderResult<&str> {
 async fn request_rerank(
     settings: &crate::config::RerankSettings,
     query: &str,
-    documents: &[String],
+    documents: &[Cow<'_, str>],
 ) -> ProviderResult<RerankResponse> {
     let endpoint = provider_endpoint(&settings.api, &settings.api_type)?;
     let request = http_client_with_timeout(settings.proxy.as_deref(), INTERACTIVE_RERANK_TIMEOUT)?
@@ -309,8 +351,9 @@ fn normalize_results(
 #[cfg(test)]
 mod tests {
     use super::{
-        RERANK_MAX_BATCH_TOKENS, RERANK_MAX_PAIR_TOKENS, RERANK_TOKENIZER_BYTES,
-        can_bypass_rerank_tokenizer, load_rerank_tokenizer, split_rerank_document,
+        RERANK_MAX_BATCH_CHUNKS, RERANK_MAX_BATCH_TOKENS, RERANK_MAX_PAIR_TOKENS,
+        RERANK_TOKENIZER_BYTES, fast_pack_rerank_batches, load_rerank_tokenizer,
+        split_rerank_document,
     };
 
     #[test]
@@ -323,7 +366,7 @@ mod tests {
     }
 
     #[test]
-    fn fast_path_budget_stays_strictly_within_real_tokenizer_limits() {
+    fn fast_pack_handles_multi_batch_within_real_tokenizer_limits() {
         let tokenizer = load_rerank_tokenizer("BAAI/bge-reranker-v2-m3").unwrap();
         let query = "排查 PostgreSQL 索引与内存优化";
         let docs = vec![
@@ -331,19 +374,37 @@ mod tests {
             "a!@#$%^&*()_+-=[]{}|;':,./<>?".repeat(100),
             " \n\t".repeat(500),
         ];
-        assert!(can_bypass_rerank_tokenizer(query, &docs));
-        let mut total_tokens = 0;
-        for doc in &docs {
-            let count = tokenizer.encode((query, doc.as_str()), true).unwrap().len();
-            assert!(count <= RERANK_MAX_PAIR_TOKENS);
-            total_tokens += count;
+        let batches = fast_pack_rerank_batches(query, &docs).expect("短文档应命中免分词快打包");
+        assert_eq!(batches.len(), 1);
+        for batch in &batches {
+            assert!(batch.chunks.len() <= RERANK_MAX_BATCH_CHUNKS);
+            let mut total_tokens = 0;
+            for chunk in &batch.chunks {
+                let count = tokenizer.encode((query, chunk.as_ref()), true).unwrap().len();
+                assert!(count <= RERANK_MAX_PAIR_TOKENS);
+                total_tokens += count;
+            }
+            assert!(total_tokens <= RERANK_MAX_BATCH_TOKENS);
         }
-        assert!(total_tokens <= RERANK_MAX_BATCH_TOKENS);
 
+        // 超过 40 篇短文档也应免分词拆成多批并保留全部 owner
+        let many_short = (0..65).map(|i| format!("doc-{i} 短文本内容")).collect::<Vec<_>>();
+        let multi = fast_pack_rerank_batches(query, &many_short).expect("多批短文档应免分词打包");
+        assert_eq!(multi.len(), 2);
+        assert_eq!(multi[0].chunks.len(), 40);
+        assert_eq!(multi[1].chunks.len(), 25);
+        let owners = multi.iter().flat_map(|b| b.owners.iter().copied()).collect::<Vec<_>>();
+        assert_eq!(owners, (0..65).collect::<Vec<_>>());
+
+        // 20 篇 2KB 文档（总量 > 16KB）也应免分词拆成多批
+        let many_med = (0..20).map(|_| "x".repeat(2000)).collect::<Vec<_>>();
+        let med_batches = fast_pack_rerank_batches(query, &many_med).expect("20x2KB 应免分词分批");
+        assert!(med_batches.len() >= 3);
+        assert_eq!(med_batches.iter().map(|b| b.chunks.len()).sum::<usize>(), 20);
+
+        // 单篇超过 4096B 安全上界时回退到真实分词器
         let oversized = vec!["a".repeat(5000)];
-        assert!(!can_bypass_rerank_tokenizer(query, &oversized));
-        let too_many = vec!["short".to_string(); 41];
-        assert!(!can_bypass_rerank_tokenizer(query, &too_many));
+        assert!(fast_pack_rerank_batches(query, &oversized).is_none());
     }
 
     #[test]

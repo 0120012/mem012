@@ -1,5 +1,6 @@
 // What：承载 search_memory 搜索工具入口。
 // Why：先把工具路由接通，后续查询逻辑集中在独立模块里迭代。
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
@@ -12,6 +13,15 @@ type ToolResult<T> = Result<T, Box<dyn std::error::Error>>;
 const CANDIDATE_BUDGET: i32 = 40;
 // Why：限制超长正文参与初排 similarity 的前缀长度，封顶大文档 CPU 开销，长文终排仍由 rerank 决定。
 const CONTENT_SIMILARITY_PREFIX_CHARS: usize = 4000;
+// Why：短文直通零改动；长文裁剪后正文 <= 3000B，使候选稳定落入 rerank 免分词快路径 (4096B)。
+const RERANK_CONTENT_CROP_THRESHOLD_BYTES: usize = 3000;
+const RERANK_CONTENT_BUDGET_BYTES: usize = 3000;
+const RERANK_KEYWORD_WINDOW_RADIUS_BYTES: usize = 360;
+const RERANK_WINDOW_MERGE_GAP_BYTES: usize = 64;
+const RERANK_LINE_SNAP_BYTES: usize = 80;
+const RERANK_FALLBACK_HEAD_BYTES: usize = 1200;
+const RERANK_MIN_WINDOW_BYTES: usize = 120;
+const VECTOR_HIT_CHUNKS_PER_MEMORY: usize = 3;
 const FIELD_COLUMNS: [(&str, &str); 5] = [
     ("title", "title_text"),
     ("summary", "summary_text"),
@@ -63,6 +73,20 @@ struct SearchTermsPlan {
     any: Vec<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VectorHitRange {
+    start_byte: usize,
+    end_byte: usize,
+    title_path: String,
+}
+
+#[derive(Default)]
+struct RerankSource {
+    keywords: String,
+    content: String,
+    recall_when: String,
+}
+
 #[allow(dead_code)]
 struct SearchCandidate {
     memory_uuid: String,
@@ -73,8 +97,279 @@ struct SearchCandidate {
     matched_fields: Vec<String>,
     score: f32,
     updated_at: String,
-    vector_range: Vec<(usize, usize)>,
-    rerank_document: String,
+    vector_range: Vec<VectorHitRange>,
+    rerank_source: RerankSource,
+}
+
+struct LowerTextIndex {
+    lower: String,
+    orig_bounds: Vec<(usize, usize)>,
+}
+
+impl LowerTextIndex {
+    fn new(text: &str) -> Self {
+        // What：构建小写文本及每个小写字节到原文字节范围的映射表。
+        // Why：Unicode 小写转换可能改变字节长度（如 'İ'），显式映射可保证回切原文永不 panic。
+        let mut lower = String::with_capacity(text.len());
+        let mut orig_bounds = Vec::with_capacity(text.len());
+        for (orig_start, ch) in text.char_indices() {
+            let orig_end = orig_start + ch.len_utf8();
+            for lc in ch.to_lowercase() {
+                let before = lower.len();
+                lower.push(lc);
+                for _ in before..lower.len() {
+                    orig_bounds.push((orig_start, orig_end));
+                }
+            }
+        }
+        Self { lower, orig_bounds }
+    }
+
+    fn find_spans(&self, needle: &str, max_hits: usize) -> Vec<(usize, usize)> {
+        let lower_needle = needle.to_lowercase();
+        if lower_needle.is_empty() || max_hits == 0 {
+            return Vec::new();
+        }
+        let mut spans = Vec::new();
+        let mut offset = 0;
+        while spans.len() < max_hits && offset < self.lower.len() {
+            let Some(found) = self.lower[offset..].find(&lower_needle) else {
+                break;
+            };
+            let start_idx = offset + found;
+            let end_idx = start_idx + lower_needle.len();
+            let orig_start = self.orig_bounds[start_idx].0;
+            let orig_end = self.orig_bounds[end_idx - 1].1;
+            spans.push((orig_start, orig_end));
+            offset = end_idx;
+        }
+        spans
+    }
+}
+
+fn floor_char_boundary(s: &str, idx: usize) -> usize {
+    let mut pos = idx.min(s.len());
+    while pos > 0 && !s.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    pos
+}
+
+fn ceil_char_boundary(s: &str, idx: usize) -> usize {
+    let mut pos = idx.min(s.len());
+    while pos < s.len() && !s.is_char_boundary(pos) {
+        pos += 1;
+    }
+    pos
+}
+
+fn snap_window_bounds(content: &str, start: usize, end: usize) -> (usize, usize) {
+    let mut s = floor_char_boundary(content, start);
+    let mut e = ceil_char_boundary(content, end);
+    if s > 0 {
+        let search_from = floor_char_boundary(content, s.saturating_sub(RERANK_LINE_SNAP_BYTES));
+        if let Some(rel) = content[search_from..s].rfind('\n') {
+            s = search_from + rel + 1;
+        }
+    }
+    if e < content.len() {
+        let search_to = ceil_char_boundary(content, e.saturating_add(RERANK_LINE_SNAP_BYTES));
+        if let Some(rel) = content[e..search_to].find('\n') {
+            e += rel;
+        }
+    }
+    (s, e.max(s))
+}
+
+fn merge_intervals(mut intervals: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    if intervals.len() <= 1 {
+        return intervals;
+    }
+    intervals.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(intervals.len());
+    for (start, end) in intervals {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1.saturating_add(RERANK_WINDOW_MERGE_GAP_BYTES)
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged
+}
+
+fn total_covered_bytes(intervals: &[(usize, usize)]) -> usize {
+    intervals.iter().map(|(s, e)| e.saturating_sub(*s)).sum()
+}
+
+fn try_add_budgeted_window(
+    content: &str,
+    windows: &mut Vec<(usize, usize)>,
+    start: usize,
+    end: usize,
+    budget: usize,
+) {
+    let used = total_covered_bytes(windows);
+    let remaining = budget.saturating_sub(used);
+    if remaining < RERANK_MIN_WINDOW_BYTES {
+        return;
+    }
+    let (s, mut e) = snap_window_bounds(content, start, end);
+    if e <= s {
+        return;
+    }
+    if e - s > remaining {
+        e = floor_char_boundary(content, s + remaining);
+        if e <= s {
+            return;
+        }
+    }
+    windows.push((s, e));
+    *windows = merge_intervals(std::mem::take(windows));
+}
+
+fn extract_rerank_content<'a>(
+    content: &'a str,
+    vector_ranges: &[VectorHitRange],
+    include_terms: &[String],
+    query: &str,
+) -> Cow<'a, str> {
+    // What：短文原文直通；超长正文按 vector_range -> include 词 -> query 词 -> 头部兜底提取证据窗。
+    // Why：大幅压缩远程 Cross-Encoder 负载并保住免分词快路径，同时优先保留语义命中块与关键词证据。
+    if content.len() <= RERANK_CONTENT_CROP_THRESHOLD_BYTES {
+        return Cow::Borrowed(content);
+    }
+    let lower_index = LowerTextIndex::new(content);
+    let mut query_terms: Vec<&str> = Vec::new();
+    let mut seen_terms: HashSet<String> = include_terms.iter().map(|t| t.to_lowercase()).collect();
+    for term in query.split_whitespace() {
+        if seen_terms.insert(term.to_lowercase()) {
+            query_terms.push(term);
+        }
+    }
+    let include_hits: Vec<Vec<(usize, usize)>> = include_terms
+        .iter()
+        .map(|term| lower_index.find_spans(term, 3))
+        .collect();
+    let query_hits: Vec<Vec<(usize, usize)>> = query_terms
+        .iter()
+        .map(|term| lower_index.find_spans(term, 2))
+        .collect();
+
+    let mut windows: Vec<(usize, usize)> = Vec::new();
+    let mut sections: Vec<&str> = Vec::new();
+
+    // 1. 优先保留向量命中的语义块（按距离由近到远）
+    for vr in vector_ranges {
+        if vr.start_byte >= vr.end_byte || vr.end_byte > content.len() {
+            continue;
+        }
+        let s = floor_char_boundary(content, vr.start_byte);
+        let e = ceil_char_boundary(content, vr.end_byte);
+        if e <= s {
+            continue;
+        }
+        let title_path = vr.title_path.trim();
+        if !title_path.is_empty() && !sections.contains(&title_path) {
+            sections.push(title_path);
+        }
+        let remaining = RERANK_CONTENT_BUDGET_BYTES.saturating_sub(total_covered_bytes(&windows));
+        if remaining < RERANK_MIN_WINDOW_BYTES {
+            break;
+        }
+        if e - s <= remaining {
+            try_add_budgeted_window(content, &mut windows, s, e, RERANK_CONTENT_BUDGET_BYTES);
+        } else {
+            // 单块超预算时优先围绕块内关键词命中点截取，无命中则取块头
+            let mut matched_in_chunk = false;
+            for spans in include_hits.iter().chain(&query_hits) {
+                if let Some(&(hs, he)) = spans.iter().find(|&&(hs, he)| hs >= s && he <= e) {
+                    let ws = hs.saturating_sub(RERANK_KEYWORD_WINDOW_RADIUS_BYTES).max(s);
+                    let we = he.saturating_add(RERANK_KEYWORD_WINDOW_RADIUS_BYTES).min(e);
+                    try_add_budgeted_window(content, &mut windows, ws, we, RERANK_CONTENT_BUDGET_BYTES);
+                    matched_in_chunk = true;
+                }
+            }
+            if !matched_in_chunk {
+                try_add_budgeted_window(content, &mut windows, s, s + remaining, RERANK_CONTENT_BUDGET_BYTES);
+            }
+        }
+    }
+
+    // 2. 补充关键词窗口：先保每个 include 词首命中，再补 query 词首命中，最后补其余命中
+    for spans in &include_hits {
+        if let Some(&(hs, he)) = spans.first() {
+            try_add_budgeted_window(
+                content,
+                &mut windows,
+                hs.saturating_sub(RERANK_KEYWORD_WINDOW_RADIUS_BYTES),
+                he.saturating_add(RERANK_KEYWORD_WINDOW_RADIUS_BYTES),
+                RERANK_CONTENT_BUDGET_BYTES,
+            );
+        }
+    }
+    for spans in &query_hits {
+        if let Some(&(hs, he)) = spans.first() {
+            try_add_budgeted_window(
+                content,
+                &mut windows,
+                hs.saturating_sub(RERANK_KEYWORD_WINDOW_RADIUS_BYTES),
+                he.saturating_add(RERANK_KEYWORD_WINDOW_RADIUS_BYTES),
+                RERANK_CONTENT_BUDGET_BYTES,
+            );
+        }
+    }
+    for spans in &include_hits {
+        for &(hs, he) in spans.iter().skip(1) {
+            try_add_budgeted_window(
+                content,
+                &mut windows,
+                hs.saturating_sub(RERANK_KEYWORD_WINDOW_RADIUS_BYTES),
+                he.saturating_add(RERANK_KEYWORD_WINDOW_RADIUS_BYTES),
+                RERANK_CONTENT_BUDGET_BYTES,
+            );
+        }
+    }
+
+    // 3. 兜底：长文仅命中标题/摘要且无向量块时保留正文开篇
+    if windows.is_empty() {
+        let head_end = floor_char_boundary(content, RERANK_FALLBACK_HEAD_BYTES);
+        windows.push((0, head_end));
+    }
+
+    let mut out = String::with_capacity(total_covered_bytes(&windows) + 64);
+    if !sections.is_empty() {
+        let _ = writeln!(&mut out, "[section] {}", sections.join(" | "));
+    }
+    for (idx, (s, e)) in windows.into_iter().enumerate() {
+        if idx > 0 {
+            out.push_str("\n...\n");
+        }
+        out.push_str(&content[s..e]);
+    }
+    Cow::Owned(out)
+}
+
+fn build_candidate_rerank_document(plan: &SearchPlan, candidate: &SearchCandidate) -> String {
+    let cropped_content = if plan.fields.iter().any(|f| f == "content") {
+        extract_rerank_content(
+            &candidate.rerank_source.content,
+            &candidate.vector_range,
+            &plan.terms.all,
+            &plan.query,
+        )
+    } else {
+        Cow::Borrowed("")
+    };
+    format_rerank_document(
+        &plan.fields,
+        &candidate.title_norm,
+        &candidate.summary,
+        &candidate.rerank_source.keywords,
+        cropped_content.as_ref(),
+        &candidate.rerank_source.recall_when,
+    )
 }
 
 fn format_rerank_document(
@@ -86,7 +381,7 @@ fn format_rerank_document(
     recall_when: &str,
 ) -> String {
     // What：按 plan.fields 顺序与标签格式组装单条候选的重排文档。
-    // Why：在两路召回时直接随查询结果构造，省去独立的跨洋回查 RTT 并保持与原文档逐字节一致。
+    // Why：延迟到 merge_recalls 后统一组装，既省去独立回查 RTT，又让 K+V 合并后的候选共享 vector_range。
     ["title", "summary", "keywords", "content", "recall_when"]
         .into_iter()
         .zip([title, summary, keywords, content, recall_when])
@@ -181,7 +476,11 @@ fn merge_recalls(
                 exhausted = false;
                 if let Some(&idx) = index_by_uuid.get(&candidate.memory_uuid) {
                     let existing = &mut results[idx];
-                    existing.vector_range.extend(candidate.vector_range);
+                    for range in candidate.vector_range {
+                        if !existing.vector_range.contains(&range) {
+                            existing.vector_range.push(range);
+                        }
+                    }
                     for field in candidate.matched_fields {
                         if !existing.matched_fields.contains(&field) {
                             existing.matched_fields.push(field);
@@ -514,14 +813,6 @@ async fn search_literal_candidates(
         let rerank_keywords: String = row.try_get(8)?;
         let rerank_content: String = row.try_get(9)?;
         let rerank_recall_when: String = row.try_get(10)?;
-        let rerank_document = format_rerank_document(
-            &plan.fields,
-            &title_norm,
-            &summary,
-            &rerank_keywords,
-            &rerank_content,
-            &rerank_recall_when,
-        );
         results.push(SearchCandidate {
             memory_uuid,
             title_norm,
@@ -532,7 +823,11 @@ async fn search_literal_candidates(
             score,
             updated_at,
             vector_range: Vec::new(),
-            rerank_document,
+            rerank_source: RerankSource {
+                keywords: rerank_keywords,
+                content: rerank_content,
+                recall_when: rerank_recall_when,
+            },
         });
     }
     Ok(SearchOutcome {
@@ -588,7 +883,9 @@ async fn search_embedding_fallback(
             END IF;
         END $$;
         WITH scoped AS MATERIALIZED (
-            SELECT e.memory_uuid, u.updated_at, (e.embedding <=> '{vector}'::vector) AS distance
+            SELECT e.memory_uuid, u.updated_at, e.chunk_index,
+                e.content_start_byte, e.content_end_byte, e.title_path,
+                (e.embedding <=> '{vector}'::vector) AS distance
             FROM memory_embeddings e
             JOIN memory_units u ON u.uuid = e.memory_uuid AND u.revision = e.source_revision
             WHERE e.embedding_model = {model_literal} AND e.embedding_dimension = {dimension}
@@ -598,9 +895,13 @@ async fn search_embedding_fallback(
         )
         SELECT memory_uuid::text, title_text, status, summary_text,
             (1 - distance)::real AS score, memories.updated_at::text,
-            {rerank_keywords}, {rerank_content}, {rerank_recall_when}
+            {rerank_keywords}, {rerank_content}, {rerank_recall_when},
+            memories.chunk_starts, memories.chunk_ends, memories.chunk_titles
         FROM (
-            SELECT memory_uuid, min(distance) AS distance, max(updated_at) AS updated_at
+            SELECT memory_uuid, min(distance) AS distance, max(updated_at) AS updated_at,
+                (array_agg(content_start_byte ORDER BY distance ASC, chunk_index ASC))[1:{VECTOR_HIT_CHUNKS_PER_MEMORY}] AS chunk_starts,
+                (array_agg(content_end_byte ORDER BY distance ASC, chunk_index ASC))[1:{VECTOR_HIT_CHUNKS_PER_MEMORY}] AS chunk_ends,
+                (array_agg(title_path ORDER BY distance ASC, chunk_index ASC))[1:{VECTOR_HIT_CHUNKS_PER_MEMORY}] AS chunk_titles
             FROM scoped WHERE distance <= {max_distance} GROUP BY memory_uuid
         ) memories
         JOIN memory_search_index USING (memory_uuid)
@@ -625,14 +926,23 @@ async fn search_embedding_fallback(
         let keywords: String = row.try_get(6)?;
         let content: String = row.try_get(7)?;
         let recall_when: String = row.try_get(8)?;
-        let rerank_document = format_rerank_document(
-            &plan.fields,
-            &title_norm,
-            &summary,
-            &keywords,
-            &content,
-            &recall_when,
-        );
+        let chunk_starts: Vec<i64> = row.try_get(9)?;
+        let chunk_ends: Vec<i64> = row.try_get(10)?;
+        let chunk_titles: Vec<String> = row.try_get(11)?;
+        let vector_range = chunk_starts
+            .into_iter()
+            .zip(chunk_ends)
+            .zip(chunk_titles)
+            .filter_map(|((start, end), title_path)| {
+                let start_byte = usize::try_from(start).ok()?;
+                let end_byte = usize::try_from(end).ok()?;
+                (end_byte > start_byte).then_some(VectorHitRange {
+                    start_byte,
+                    end_byte,
+                    title_path,
+                })
+            })
+            .collect();
         results.push(SearchCandidate {
             memory_uuid,
             title_norm,
@@ -642,8 +952,12 @@ async fn search_embedding_fallback(
             matched_fields: Vec::new(),
             score,
             updated_at,
-            vector_range: Vec::new(),
-            rerank_document,
+            vector_range,
+            rerank_source: RerankSource {
+                keywords,
+                content,
+                recall_when,
+            },
         });
     }
     Ok(SearchOutcome {
@@ -658,8 +972,8 @@ async fn rerank_candidates(
     plan: &SearchPlan,
     mut outcome: SearchOutcome,
 ) -> ToolResult<SearchOutcome> {
-    // What：复用召回阶段已按 plan.fields 组装好的重排文档，调用 rerank provider 重排并按阈值过滤。
-    // Why：消除独立回查 DB RTT；provider 失败或缺失配置时保留原召回结果。
+    // What：在合并完 K/V 候选与 vector_range 后组装裁剪证据文档，调用 rerank provider 重排并按阈值过滤。
+    // Why：消除独立回查 DB RTT，并让 K+V 双命中候选都能利用 vector_range 裁剪超长正文。
     let Some(settings) = context.rerank_settings else {
         eprintln!("search_memory rerank_failed: configuration unavailable");
         outcome.errors.push("rerank_failed");
@@ -668,7 +982,7 @@ async fn rerank_candidates(
     let documents = outcome
         .results
         .iter()
-        .map(|candidate| candidate.rerank_document.clone())
+        .map(|candidate| build_candidate_rerank_document(plan, candidate))
         .collect::<Vec<_>>();
     let Ok(ranked) =
         crate::provider::rerank::rerank_text_documents(settings, &plan.semantic_query, &documents)
@@ -766,8 +1080,9 @@ async fn print_search_response(
 #[cfg(test)]
 mod tests {
     use super::{
-        SearchCandidate, SearchOutcome, SearchPlan, SearchTermsPlan, apply_rerank_results,
-        build_literal_search_sql, build_query_term_patterns, build_semantic_query,
+        RERANK_CONTENT_BUDGET_BYTES, RerankSource, SearchCandidate, SearchOutcome, SearchPlan,
+        SearchTermsPlan, VectorHitRange, apply_rerank_results, build_literal_search_sql,
+        build_query_term_patterns, build_semantic_query, extract_rerank_content,
         format_rerank_document, format_vector_literal, merge_recalls, parse_search_request,
         sql_escape_string,
     };
@@ -855,7 +1170,12 @@ mod tests {
         k1.matched_fields = vec!["title".to_string()];
         let k2 = test_candidate("u2");
         let mut v1 = test_candidate("u1");
-        v1.vector_range = vec![(10, 40)];
+        let hit = VectorHitRange {
+            start_byte: 10,
+            end_byte: 40,
+            title_path: "架构 > 索引".to_string(),
+        };
+        v1.vector_range = vec![hit.clone()];
         v1.matched_fields = vec!["title".to_string(), "summary".to_string()];
         let v2 = test_candidate("u3");
         let (merged, errors) = merge_recalls(
@@ -865,8 +1185,53 @@ mod tests {
         assert!(errors.is_empty());
         let ids = merged.iter().map(|c| c.memory_uuid.as_str()).collect::<Vec<_>>();
         assert_eq!(ids, vec!["u1", "u2", "u3"]);
-        assert_eq!(merged[0].vector_range, vec![(10, 40)]);
+        assert_eq!(merged[0].vector_range, vec![hit]);
         assert_eq!(merged[0].matched_fields, vec!["title", "summary"]);
+    }
+
+    #[test]
+    fn extract_rerank_content_preserves_short_and_crops_long_with_vector_and_keyword_evidence() {
+        // 1) 短文原文直通
+        let short = "短记忆正文🧠不裁剪";
+        let out_short = extract_rerank_content(short, &[], &["记忆".to_string()], "短记忆");
+        assert_eq!(out_short.as_ref(), short);
+
+        // 2) 长文：带 vector_range + title_path + 远端关键词（含变长小写 Unicode 'İ'）
+        let head = "前言背景段落\n".repeat(120); // ~2400B
+        let vec_marker = "关键语义段落：使用 HNSW 与原子换表。\n";
+        let vec_start = head.len();
+        let mid_chunk = format!("{vec_marker}{}", "常规说明文字。\n".repeat(20));
+        let vec_end = vec_start + mid_chunk.len();
+        let filler = format!("İstanbul 变长字符🧠{}\n", "无关填充行\n".repeat(300));
+        let kw_marker = "远端关键词证据：NEEDLE_ALPHA 配置详情。\n";
+        let tail = "尾部噪音。\n".repeat(200);
+        let long_doc = format!("{head}{mid_chunk}{filler}{kw_marker}{tail}");
+        assert!(long_doc.len() > 10_000);
+
+        let ranges = vec![VectorHitRange {
+            start_byte: vec_start,
+            end_byte: vec_end,
+            title_path: "设计 > 索引切换".to_string(),
+        }];
+        let cropped = extract_rerank_content(
+            &long_doc,
+            &ranges,
+            &["needle_alpha".to_string()],
+            "如何安全切换索引",
+        );
+        assert!(cropped.contains("[section] 设计 > 索引切换"));
+        assert!(cropped.contains(vec_marker.trim()));
+        assert!(cropped.contains("NEEDLE_ALPHA"));
+        assert!(cropped.len() <= RERANK_CONTENT_BUDGET_BYTES + 256);
+
+        // 3) 越界或落在 UTF-8 多字节中间的脏 vector_range 绝不 panic，且无正文命中时兜底返回头部
+        let dirty = vec![
+            VectorHitRange { start_byte: 999_999, end_byte: 1_000_010, title_path: String::new() },
+            VectorHitRange { start_byte: 1, end_byte: 5, title_path: String::new() },
+        ];
+        let fallback = extract_rerank_content(&long_doc, &dirty, &["不存在的词xyz".to_string()], "无匹配");
+        assert!(!fallback.is_empty());
+        assert!(fallback.len() <= RERANK_CONTENT_BUDGET_BYTES + 128);
     }
 
     #[test]
@@ -948,7 +1313,7 @@ mod tests {
             score: 0.0,
             updated_at: String::new(),
             vector_range: Vec::new(),
-            rerank_document: String::new(),
+            rerank_source: RerankSource::default(),
         }
     }
 }
