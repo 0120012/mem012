@@ -66,16 +66,18 @@ Rerank:                                  [免分词快路径/单次分词 + 仅�
 - [x] **1.5 交互式搜索重试与超时隔离**（`src/provider/http.rs`, `src/provider/embedding.rs`, `src/provider/rerank.rs`）
   - `http_client_with_timeout` 按 `(proxy, timeout)` 缓存隔离超时档位；交互式 `request_embedding_interactive` 使用 10s 超时 + 至多 1 次 200ms 退避，`rerank` 使用 15s 超时；后台回填/迁移保留 180s 与 `[5,20,60]s`。
 
-### Phase 2：字面检索 SQL 与索引深度优化（`src/tools/search_memory.rs`, `src/psql/init_db.rs`, `src/psql/search_index.rs`）
-- [ ] **2.1 预过滤索引与单表收敛**
-  - 默认全字段搜索时优先用 `all_text ILIKE ALL($include)` 走单张 `memory_search_index_all_text_trgm_idx` 交集预过滤（外层保留精准逐字段检查防跨字段拼接误命中）。
-  - 在 `memory_search_index` 增加并同步 `updated_at`（依赖门禁 B），字面召回免 `JOIN memory_units`。
-- [ ] **2.2 消除全量 `similarity(content_text, $1)` 与重复扫描**
-  - 在 Rust 侧预处理 `query_terms`（去重、lower、转义），移除 PG 正则拆分及死条件 `$9`/`$11`。
-  - 去掉 `scoped` 中 `SELECT *` 与 `concat_ws` 全文大拷贝；仅在 `LIMIT 40` 后对最多 40 条候选计算 `content_preview` 与 `matched_fields`，避免全量命中行计算昂贵的 `similarity(content_text, $1)`。
-  - `merge_recalls` 改用 `HashMap` 实现 $O(N)$ 去重合并。
-- [ ] **2.3 1~2 字中文短词索引评估**
-  - 在目标库核查 1~2 字中文 `terms.include` 的执行计划与耗时；若成为真实瓶颈，按数据规模评估 `pg_bigm` 扩展或常驻内存倒排方案。
+### Phase 2：字面检索 SQL 与索引深度优化（`src/tools/search_memory.rs`）
+- [x] **2.1 预过滤索引与单往返收敛**
+  - 含 `content` 的多字段搜索改用逐项标量 `m.all_text ILIKE ...` AND 预过滤（实测 `pg_trgm` GIN 不支持 `ILIKE ALL(ARRAY)`，改为标量 AND 后自然命中单张 `all_text` GIN 交集），外层保留逐字段精准校验防跨字段拼接误命中；窄字段仅扫启用列 GIN，不触碰 `all_text` 与 `content_text`。
+  - 经门禁 B 确认暂不改动 9 个 profile 库 schema，保留主键 `JOIN memory_units`（实测 25 行仅 0.1 ms）。
+  - 路线 K 通过词法层 `sql_escape_string`（`E'...'` 拒绝 NUL、转义 `\`/`'`/`\n`/`\r`）改走 `sqlx::raw_sql`（Simple Query），稳定省去 1 次 `Parse+Describe` 跨洋 RTT（~247 ms）。
+- [x] **2.2 消除全量 `similarity(content_text, $1)`、拷贝与重复扫描**
+  - 在 Rust 侧实现 `build_query_term_patterns`（空白拆分、小写去重、字面转义），移除 PG `regexp_split_to_table`、死条件 `$9`/`$11` 及动态 `$bool` 分支。
+  - 去掉 `scoped` 中 `SELECT *` 与 `concat_ws` 全文大拷贝，OR 链将 `content_text` 置末短路；`content_text` 相似度计算封顶至前 4000 字符；通过 `WITH ranked AS MATERIALIZED (... LIMIT 40)` 将 `content_preview`、`matched_fields` 延迟至最多 40 条候选后计算。
+  - `merge_recalls` 改用 `HashMap<String, usize>` 实现 $O(N)$ 去重合并。
+- [x] **2.3 1~2 字中文短词索引评估**
+  - 已在目标库只读核查：`pg_available_extensions` 仅含 `pg_trgm 1.6` 与 `vector 0.8.7`，未安装 `pg_bigm`；`claude` 库当前仅 7 条记录（最大正文 996 字符）。
+  - 5,000 条 × ~2,500 字符临时样本实测：2 字中文词因无可用 trigram 走 Seq Scan（新 SQL `364.7 ms` vs 旧 SQL `413.8 ms`）；当前规模下无需改造 PG 镜像，若未来单库超数千条长文且高频查 1~2 字中文，可在 Phase 4 常驻服务层引入内存索引或为 PG 镜像集成 `pg_bigm`。
 
 ### Phase 3：Rerank 载荷裁剪与流水线并发（`src/tools/search_memory.rs`, `src/provider/rerank.rs`，依赖门禁 C）
 - [ ] **3.1 接通 `vector_range` 与关键词证据窗口**

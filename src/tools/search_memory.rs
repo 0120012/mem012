@@ -1,5 +1,6 @@
 // What：承载 search_memory 搜索工具入口。
 // Why：先把工具路由接通，后续查询逻辑集中在独立模块里迭代。
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use serde::Deserialize;
@@ -9,6 +10,23 @@ type ToolResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 // 候选预算独立于最终 limit；在小规模 tune 验收后冻结，质量范围见验收记录。
 const CANDIDATE_BUDGET: i32 = 40;
+// Why：限制超长正文参与初排 similarity 的前缀长度，封顶大文档 CPU 开销，长文终排仍由 rerank 决定。
+const CONTENT_SIMILARITY_PREFIX_CHARS: usize = 4000;
+const FIELD_COLUMNS: [(&str, &str); 5] = [
+    ("title", "title_text"),
+    ("summary", "summary_text"),
+    ("keywords", "keywords_text"),
+    ("content", "content_text"),
+    ("recall_when", "recall_when_text"),
+];
+// Why：OR 链将巨型 content_text 置末，命中短字段时短路跳过 TOAST 解压。
+const SHORT_CIRCUIT_FIELDS: [(&str, &str); 5] = [
+    ("title", "m.title_text"),
+    ("summary", "m.summary_text"),
+    ("keywords", "m.keywords_text"),
+    ("recall_when", "m.recall_when_text"),
+    ("content", "m.content_text"),
+];
 
 #[allow(dead_code)]
 #[derive(Deserialize)]
@@ -96,8 +114,38 @@ fn format_vector_literal(embedding: &[f32]) -> ToolResult<String> {
     Ok(output)
 }
 
-fn sql_quote_literal(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
+fn sql_escape_string(value: &str) -> ToolResult<String> {
+    // What：将 UTF-8 字符串编码为 PostgreSQL Escape String Constant（E'...'），并拒绝 NUL 字节。
+    // Why：Simple Query 单往返查询不依赖 standard_conforming_strings 配置，必须在词法层彻底隔离注入风险。
+    if value.as_bytes().contains(&0) {
+        return Err("查询参数包含非法空字符".into());
+    }
+    let mut out = String::with_capacity(value.len().saturating_add(8));
+    out.push_str("E'");
+    for ch in value.chars() {
+        match ch {
+            '\'' => out.push_str("''"),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('\'');
+    Ok(out)
+}
+
+fn build_query_term_patterns(query: &str) -> Vec<String> {
+    // What：在 Rust 侧按空白拆分 query，按小写去重后转为 ILIKE 字面模式。
+    // Why：替代 PG 内 regexp_split_to_table 与多层 replace，避免每行重复正则拆分和去重。
+    let mut seen = HashSet::new();
+    let mut patterns = Vec::new();
+    for term in query.split_whitespace() {
+        if seen.insert(term.to_lowercase()) {
+            patterns.push(literal_pattern(term));
+        }
+    }
+    patterns
 }
 
 pub(crate) fn validate_request_args(args: &serde_json::Value) -> ToolResult<()> {
@@ -125,17 +173,24 @@ fn merge_recalls(
         });
     }
     let mut results: Vec<SearchCandidate> = Vec::new();
+    let mut index_by_uuid: HashMap<String, usize> = HashMap::new();
     loop {
         let mut exhausted = true;
         for route in &mut routes {
             if let Some(candidate) = route.next() {
                 exhausted = false;
-                if let Some(existing) = results.iter_mut().find(|item| item.memory_uuid == candidate.memory_uuid) {
+                if let Some(&idx) = index_by_uuid.get(&candidate.memory_uuid) {
+                    let existing = &mut results[idx];
                     existing.vector_range.extend(candidate.vector_range);
                     for field in candidate.matched_fields {
-                        if !existing.matched_fields.contains(&field) { existing.matched_fields.push(field); }
+                        if !existing.matched_fields.contains(&field) {
+                            existing.matched_fields.push(field);
+                        }
                     }
-                } else { results.push(candidate); }
+                } else {
+                    index_by_uuid.insert(candidate.memory_uuid.clone(), results.len());
+                    results.push(candidate);
+                }
             }
         }
         if exhausted { break; }
@@ -291,150 +346,199 @@ fn literal_pattern(term: &str) -> String {
     format!("%{}%", term.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"))
 }
 
+fn any_field_ilike_expr(cols: &[&str], escaped_pattern: &str) -> String {
+    cols.iter()
+        .map(|col| format!("{col} ILIKE {escaped_pattern}"))
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
+fn build_literal_where_clause(
+    enabled_cols: &[&str],
+    content_enabled: bool,
+    include_lits: &[String],
+    exclude_lits: &[String],
+) -> String {
+    // What：按启用字段组合生成可被 GIN 索引的标量 ILIKE 预过滤与精确 include/exclude 谓词。
+    // Why：pg_trgm GIN 仅支持标量 ILIKE（不支持 ILIKE ALL(ARRAY)），拆为逐项 AND 才能命中单张 all_text GIN 交集。
+    let mut clauses = vec!["m.status IN ('active', 'pending')".to_string()];
+    if enabled_cols.len() == 1 {
+        for pat in include_lits {
+            clauses.push(format!("{} ILIKE {pat}", enabled_cols[0]));
+        }
+    } else {
+        if content_enabled {
+            for pat in include_lits {
+                clauses.push(format!("m.all_text ILIKE {pat}"));
+            }
+        }
+        for pat in include_lits {
+            clauses.push(format!("({})", any_field_ilike_expr(enabled_cols, pat)));
+        }
+    }
+    for pat in exclude_lits {
+        clauses.push(format!("NOT ({})", any_field_ilike_expr(enabled_cols, pat)));
+    }
+    clauses.join("\n            AND ")
+}
+
+fn build_literal_score_expr(
+    enabled_cols: &[&str],
+    query_lit: &str,
+    query_term_lits: &[String],
+) -> String {
+    // What：构造无 concat_ws 拷贝的字面初排计分表达式（词命中数 + 最大字段相似度）。
+    // Why：查询词不含空白，逐列 OR 短路等价于拼接串匹配，同时封顶长正文 similarity 计算量。
+    let term_hits = if query_term_lits.is_empty() {
+        "0".to_string()
+    } else {
+        query_term_lits
+            .iter()
+            .map(|pat| format!("(CASE WHEN ({}) THEN 1 ELSE 0 END)", any_field_ilike_expr(enabled_cols, pat)))
+            .collect::<Vec<_>>()
+            .join(" + ")
+    };
+    let sim_terms = enabled_cols
+        .iter()
+        .map(|col| {
+            if *col == "m.content_text" {
+                format!("similarity(left(m.content_text, {CONTENT_SIMILARITY_PREFIX_CHARS}), {query_lit})")
+            } else {
+                format!("similarity({col}, {query_lit})")
+            }
+        })
+        .collect::<Vec<_>>();
+    let sim_expr = if sim_terms.len() == 1 {
+        sim_terms[0].clone()
+    } else {
+        format!("GREATEST({})", sim_terms.join(", "))
+    };
+    format!("(({term_hits})::real + ({sim_expr})::real)::real")
+}
+
+fn build_literal_search_sql(plan: &SearchPlan) -> ToolResult<String> {
+    // What：为路线 K 生成单往返字面召回 SQL，并将预览、命中字段与重排文本推迟到 LIMIT 40 后计算。
+    // Why：去除 $bool 死分支与 PG 侧正则拆分，走 Simple Query 省去 Parse+Describe 跨洋 RTT。
+    let field_enabled = |name: &str| plan.fields.iter().any(|field| field == name);
+    let enabled_cols = SHORT_CIRCUIT_FIELDS
+        .iter()
+        .filter(|(name, _)| field_enabled(name))
+        .map(|(_, col)| *col)
+        .collect::<Vec<_>>();
+    if enabled_cols.is_empty() {
+        return Err("可搜索字段不能为空".into());
+    }
+    let query_lit = sql_escape_string(&plan.query)?;
+    let query_pat_lit = sql_escape_string(&literal_pattern(&plan.query))?;
+    let include_lits = plan
+        .terms
+        .all
+        .iter()
+        .map(|t| sql_escape_string(&literal_pattern(t)))
+        .collect::<ToolResult<Vec<_>>>()?;
+    let exclude_lits = plan.terms.none.iter().map(|t| sql_escape_string(&literal_pattern(t))).collect::<ToolResult<Vec<_>>>()?;
+    let query_term_lits = build_query_term_patterns(&plan.query)
+        .into_iter()
+        .map(|p| sql_escape_string(&p))
+        .collect::<ToolResult<Vec<_>>>()?;
+
+    let content_enabled = field_enabled("content");
+    let where_sql = build_literal_where_clause(&enabled_cols, content_enabled, &include_lits, &exclude_lits);
+    let score_sql = build_literal_score_expr(&enabled_cols, &query_lit, &query_term_lits);
+    let proj_keywords = if field_enabled("keywords") { "m.keywords_text" } else { "''::text AS keywords_text" };
+    let proj_content = if content_enabled { "m.content_text" } else { "''::text AS content_text" };
+    let proj_recall_when = if field_enabled("recall_when") { "m.recall_when_text" } else { "''::text AS recall_when_text" };
+    let preview_sql = if content_enabled {
+        let mut conds = vec![format!("content_text % {query_lit}"), format!("content_text ILIKE {query_pat_lit}")];
+        for pat in &query_term_lits {
+            if pat != &query_pat_lit {
+                conds.push(format!("content_text ILIKE {pat}"));
+            }
+        }
+        format!("CASE WHEN ({}) THEN left(content_text, 120) END", conds.join(" OR "))
+    } else {
+        "NULL::text".to_string()
+    };
+    let matched_cases = FIELD_COLUMNS
+        .iter()
+        .filter(|(name, _)| field_enabled(name))
+        .map(|(name, col)| {
+            let cond = include_lits.iter().map(|pat| format!("{col} ILIKE {pat}")).collect::<Vec<_>>().join(" OR ");
+            format!("CASE WHEN ({cond}) THEN '{name}' END")
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    Ok(format!(
+        r#"
+        WITH ranked AS MATERIALIZED (
+            SELECT m.memory_uuid, m.title_text, m.status, m.summary_text,
+                {score_sql} AS score, u.updated_at::text AS updated_at,
+                {proj_keywords}, {proj_content}, {proj_recall_when}
+            FROM memory_search_index m
+            JOIN memory_units u ON u.uuid = m.memory_uuid AND u.status IN ('active', 'pending')
+            WHERE {where_sql}
+            ORDER BY score DESC, m.title_text ASC, m.memory_uuid ASC
+            LIMIT {CANDIDATE_BUDGET}
+        )
+        SELECT memory_uuid::text, title_text, status, summary_text,
+            {preview_sql} AS content_preview,
+            ARRAY_REMOVE(ARRAY[{matched_cases}]::text[], NULL) AS matched_fields,
+            score, updated_at, keywords_text, content_text, recall_when_text
+        FROM ranked
+        ORDER BY score DESC, title_text ASC, memory_uuid ASC
+        "#
+    ))
+}
+
 async fn search_literal_candidates(
     context: &super::ToolContext<'_>,
     plan: &SearchPlan,
 ) -> ToolResult<SearchOutcome> {
-    // What：从 memory_search_index 做第一段字面候选召回。
-    // Why：正文和关键词仍消费派生投影，工作态只补齐更新时间与可见性。
-    let field_enabled = |name: &str| plan.fields.iter().any(|field| field == name);
-    let rows = sqlx::query_as::<
-        _,
-        (
-            String,
-            String,
-            String,
-            String,
-            Option<String>,
-            Vec<String>,
-            f32,
-            String,
-            String,
-            String,
-            String,
-        ),
-    >(
-        r#"
-        WITH query_terms AS (
-            SELECT term, '%' || replace(replace(replace(term, E'\\', E'\\\\'), '%', E'\\%'), '_', E'\\_') || '%' AS pattern
-            FROM regexp_split_to_table($1, '\s+') AS terms(term)
-        ), scoped AS (
-            SELECT *,
-                concat_ws(' ',
-                    CASE WHEN $2 THEN title_text END,
-                    CASE WHEN $3 THEN summary_text END,
-                    CASE WHEN $4 THEN keywords_text END,
-                    CASE WHEN $5 THEN content_text END,
-                    CASE WHEN $6 THEN recall_when_text END
-                ) AS search_text
-            FROM memory_search_index
-            WHERE status IN ('active', 'pending')
-                AND (($2 AND title_text ILIKE ANY($7::text[]))
-                    OR ($3 AND summary_text ILIKE ANY($7::text[]))
-                    OR ($4 AND keywords_text ILIKE ANY($7::text[]))
-                    OR ($5 AND content_text ILIKE ANY($7::text[]))
-                    OR ($6 AND recall_when_text ILIKE ANY($7::text[])))
-        )
-        SELECT memory_uuid::text, title_text, scoped.status, summary_text,
-            CASE WHEN $11 AND $5 AND (content_text % $1 OR content_text ILIKE $12
-                    OR EXISTS (SELECT 1 FROM query_terms WHERE content_text ILIKE pattern))
-                THEN left(content_text, 120)
-            END AS content_preview,
-            ARRAY_REMOVE(ARRAY[
-                CASE WHEN $2 AND EXISTS (SELECT 1 FROM unnest($7::text[]) t WHERE title_text ILIKE t) THEN 'title' END,
-                CASE WHEN $3 AND EXISTS (SELECT 1 FROM unnest($7::text[]) t WHERE summary_text ILIKE t) THEN 'summary' END,
-                CASE WHEN $4 AND EXISTS (SELECT 1 FROM unnest($7::text[]) t WHERE keywords_text ILIKE t) THEN 'keywords' END,
-                CASE WHEN $5 AND EXISTS (SELECT 1 FROM unnest($7::text[]) t WHERE content_text ILIKE t) THEN 'content' END,
-                CASE WHEN $6 AND EXISTS (SELECT 1 FROM unnest($7::text[]) t WHERE recall_when_text ILIKE t) THEN 'recall_when' END
-            ]::text[], NULL) AS matched_fields,
-            (
-                SELECT count(DISTINCT lower(term))::real
-                FROM query_terms
-                WHERE btrim(term) <> '' AND search_text ILIKE pattern
-            ) + GREATEST(
-                CASE WHEN $2 THEN similarity(title_text, $1) ELSE 0 END,
-                CASE WHEN $3 THEN similarity(summary_text, $1) ELSE 0 END,
-                CASE WHEN $4 THEN similarity(keywords_text, $1) ELSE 0 END,
-                CASE WHEN $5 THEN similarity(content_text, $1) ELSE 0 END,
-                CASE WHEN $6 THEN similarity(recall_when_text, $1) ELSE 0 END
-            ) AS score, u.updated_at::text AS updated_at,
-            CASE WHEN $4 THEN keywords_text ELSE '' END AS rerank_keywords,
-            CASE WHEN $5 THEN content_text ELSE '' END AS rerank_content,
-            CASE WHEN $6 THEN recall_when_text ELSE '' END AS rerank_recall_when
-        FROM scoped JOIN memory_units u ON u.uuid = scoped.memory_uuid AND u.status IN ('active', 'pending')
-        WHERE NOT EXISTS (SELECT 1 FROM unnest($7::text[]) AS terms(term) WHERE NOT (
-                ($2 AND title_text ILIKE term)
-                OR ($3 AND summary_text ILIKE term)
-                OR ($4 AND keywords_text ILIKE term)
-                OR ($5 AND content_text ILIKE term)
-                OR ($6 AND recall_when_text ILIKE term)))
-            AND NOT EXISTS (SELECT 1 FROM unnest($8::text[]) AS terms(term) WHERE
-                ($2 AND title_text ILIKE term)
-                OR ($3 AND summary_text ILIKE term)
-                OR ($4 AND keywords_text ILIKE term)
-                OR ($5 AND content_text ILIKE term)
-                OR ($6 AND recall_when_text ILIKE term))
-            AND (cardinality($9::text[]) = 0 OR EXISTS (SELECT 1 FROM unnest($9::text[]) AS terms(term) WHERE search_text ILIKE term))
-        ORDER BY score DESC, title_text ASC, memory_uuid ASC
-        LIMIT $10
-        "#,
-    )
-    .bind(&plan.query)
-    .bind(field_enabled("title"))
-    .bind(field_enabled("summary"))
-    .bind(field_enabled("keywords"))
-    .bind(field_enabled("content"))
-    .bind(field_enabled("recall_when"))
-    .bind(plan.terms.all.iter().map(|term| literal_pattern(term)).collect::<Vec<_>>())
-    .bind(plan.terms.none.iter().map(|term| literal_pattern(term)).collect::<Vec<_>>())
-    .bind(plan.terms.any.iter().map(|term| literal_pattern(term)).collect::<Vec<_>>())
-    .bind(CANDIDATE_BUDGET)
-    .bind(!plan.query.is_empty())
-    .bind(literal_pattern(&plan.query))
-    .fetch_all(context.profile_pool)
-    .await?;
+    // What：通过单往返 Simple Query 从 memory_search_index 召回字面候选并组装重排文档。
+    // Why：消除 Parse+Describe 跨洋 RTT、动态 $bool 死分支与全量 concat_ws/预览计算。
+    let sql = build_literal_search_sql(plan)?;
+    let rows = sqlx::raw_sql(&sql)
+        .fetch_all(context.profile_pool)
+        .await?;
+    let mut results = Vec::with_capacity(rows.len());
+    for row in rows {
+        let memory_uuid: String = row.try_get(0)?;
+        let title_norm: String = row.try_get(1)?;
+        let status: String = row.try_get(2)?;
+        let summary: String = row.try_get(3)?;
+        let content_preview: Option<String> = row.try_get(4)?;
+        let matched_fields: Vec<String> = row.try_get(5)?;
+        let score: f32 = row.try_get(6)?;
+        let updated_at: String = row.try_get(7)?;
+        let rerank_keywords: String = row.try_get(8)?;
+        let rerank_content: String = row.try_get(9)?;
+        let rerank_recall_when: String = row.try_get(10)?;
+        let rerank_document = format_rerank_document(
+            &plan.fields,
+            &title_norm,
+            &summary,
+            &rerank_keywords,
+            &rerank_content,
+            &rerank_recall_when,
+        );
+        results.push(SearchCandidate {
+            memory_uuid,
+            title_norm,
+            status,
+            summary,
+            content_preview,
+            matched_fields,
+            score,
+            updated_at,
+            vector_range: Vec::new(),
+            rerank_document,
+        });
+    }
     Ok(SearchOutcome {
         rerank: false,
         errors: Vec::new(),
-        results: rows
-            .into_iter()
-            .map(
-                |(
-                    memory_uuid,
-                    title_norm,
-                    status,
-                    summary,
-                    content_preview,
-                    matched_fields,
-                    score,
-                    updated_at,
-                    rerank_keywords,
-                    rerank_content,
-                    rerank_recall_when,
-                )| {
-                    let rerank_document = format_rerank_document(
-                        &plan.fields,
-                        &title_norm,
-                        &summary,
-                        &rerank_keywords,
-                        &rerank_content,
-                        &rerank_recall_when,
-                    );
-                    SearchCandidate {
-                        memory_uuid,
-                        title_norm,
-                        status,
-                        summary,
-                        content_preview,
-                        matched_fields,
-                        score,
-                        updated_at,
-                        vector_range: Vec::new(),
-                        rerank_document,
-                    }
-                },
-            )
-            .collect(),
+        results,
     })
 }
 
@@ -461,7 +565,7 @@ async fn search_embedding_fallback(
     .await
     .map_err(|error| -> Box<dyn std::error::Error> { error })?;
     let vector = format_vector_literal(&embedding)?;
-    let model_literal = sql_quote_literal(&settings.model);
+    let model_literal = sql_escape_string(&settings.model)?;
     let field_enabled = |name: &str| plan.fields.iter().any(|field| field == name);
     let rerank_keywords = if field_enabled("keywords") { "keywords_text" } else { "''::text" };
     let rerank_content = if field_enabled("content") { "content_text" } else { "''::text" };
@@ -662,8 +766,10 @@ async fn print_search_response(
 #[cfg(test)]
 mod tests {
     use super::{
-        SearchCandidate, SearchTermsPlan, apply_rerank_results, build_semantic_query,
-        format_rerank_document, format_vector_literal, parse_search_request, sql_quote_literal,
+        SearchCandidate, SearchOutcome, SearchPlan, SearchTermsPlan, apply_rerank_results,
+        build_literal_search_sql, build_query_term_patterns, build_semantic_query,
+        format_rerank_document, format_vector_literal, merge_recalls, parse_search_request,
+        sql_escape_string,
     };
     use crate::provider::rerank::RerankResult;
 
@@ -744,6 +850,70 @@ mod tests {
     }
 
     #[test]
+    fn merge_recalls_interleaves_dedups_and_merges_metadata() {
+        let mut k1 = test_candidate("u1");
+        k1.matched_fields = vec!["title".to_string()];
+        let k2 = test_candidate("u2");
+        let mut v1 = test_candidate("u1");
+        v1.vector_range = vec![(10, 40)];
+        v1.matched_fields = vec!["title".to_string(), "summary".to_string()];
+        let v2 = test_candidate("u3");
+        let (merged, errors) = merge_recalls(
+            Ok(SearchOutcome { results: vec![k1, k2], rerank: false, errors: vec![] }),
+            Ok(SearchOutcome { results: vec![v1, v2], rerank: false, errors: vec![] }),
+        );
+        assert!(errors.is_empty());
+        let ids = merged.iter().map(|c| c.memory_uuid.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids, vec!["u1", "u2", "u3"]);
+        assert_eq!(merged[0].vector_range, vec![(10, 40)]);
+        assert_eq!(merged[0].matched_fields, vec!["title", "summary"]);
+    }
+
+    #[test]
+    fn build_literal_search_sql_specializes_prefilter_and_defers_projections() {
+        let full_plan = SearchPlan {
+            query: "mem012 规则".to_string(),
+            semantic_query: "mem012 规则".to_string(),
+            effective_limit: 5,
+            fields: vec![
+                "title".to_string(),
+                "summary".to_string(),
+                "keywords".to_string(),
+                "content".to_string(),
+                "recall_when".to_string(),
+            ],
+            terms: SearchTermsPlan {
+                all: vec!["mem012".to_string(), "100%_\\".to_string()],
+                none: vec!["排除'".to_string()],
+                any: Vec::new(),
+            },
+        };
+        let full_sql = build_literal_search_sql(&full_plan).unwrap();
+        assert!(full_sql.contains("WITH ranked AS MATERIALIZED"));
+        assert!(full_sql.contains("m.all_text ILIKE E'%mem012%'"));
+        assert!(full_sql.contains("m.all_text ILIKE E'%100\\\\%\\\\_\\\\\\\\%'"));
+        assert!(full_sql.contains("similarity(left(m.content_text, 4000)"));
+        assert!(full_sql.contains("NOT (m.title_text ILIKE E'%排除''%'"));
+        assert!(!full_sql.contains("concat_ws("));
+        assert!(!full_sql.contains("regexp_split_to_table"));
+
+        let narrow_plan = SearchPlan {
+            fields: vec!["title".to_string(), "summary".to_string()],
+            terms: SearchTermsPlan {
+                all: vec!["规则".to_string()],
+                none: Vec::new(),
+                any: Vec::new(),
+            },
+            ..full_plan
+        };
+        let narrow_sql = build_literal_search_sql(&narrow_plan).unwrap();
+        assert!(!narrow_sql.contains("m.all_text"));
+        assert!(!narrow_sql.contains("m.content_text"));
+        assert!(narrow_sql.contains("NULL::text AS content_preview"));
+        assert!(!narrow_sql.contains("NOT ("));
+    }
+
+    #[test]
     fn format_helpers_preserve_document_layout_and_validate_vectors() {
         let doc = format_rerank_document(
             &["summary".to_string(), "title".to_string()],
@@ -756,7 +926,15 @@ mod tests {
         assert_eq!(doc, "[title]\nT\n[summary]\nS");
         assert_eq!(format_vector_literal(&[0.5, -1.25]).unwrap(), "[0.5,-1.25]");
         assert!(format_vector_literal(&[0.5, f32::NAN]).is_err());
-        assert_eq!(sql_quote_literal("a'b"), "'a''b'");
+        assert_eq!(
+            sql_escape_string("a'b\\c\nd\r'; DROP TABLE x; --").unwrap(),
+            "E'a''b\\\\c\\nd\\r''; DROP TABLE x; --'"
+        );
+        assert!(sql_escape_string("bad\0nul").is_err());
+        assert_eq!(
+            build_query_term_patterns("  Mem012   MEM012 100%_\\x "),
+            vec!["%Mem012%".to_string(), "%100\\%\\_\\\\x%".to_string()]
+        );
     }
 
     fn test_candidate(title_norm: &str) -> SearchCandidate {

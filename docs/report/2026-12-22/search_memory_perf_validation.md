@@ -32,3 +32,44 @@
 - 远程 `rerank_http`（A2/C2 命中免分词快路径，`tok_load = 0 ms`）：**~115 ms**。
 
 结论：Phase 1 已将单次短命 CLI 的端到端耗时从 **6.1s–12.0s** 压缩至 **0.98s–1.27s（热连最高 9.9x 提速）**；剩余 ~980 ms 基本全部是物理跨洋光速 RTT（`247 ms × 3~4`），将在后续 Phase 2（大表 SQL/索引优化）与 Phase 4（复用 DB 同机房常驻服务与热点缓存）继续突破 **30x–100x+**。
+
+---
+
+## Phase 2 验收结果（2026-12-23）
+
+### 1. 单元、构建与边界语义验证
+- `cargo test --quiet`：**134 passed, 0 failed, 2 ignored**（新增 `merge_recalls` 交替合并/去重单测、`sql_escape_string` + `build_query_term_patterns` 边界与注入转义单测、`build_literal_search_sql` 全字段/窄字段特化单测）。
+- `cargo build --release --quiet` 与 `git diff --check` 均通过，零新增告警。
+- 事务内 `pg_temp` 临时表（`ON COMMIT DROP` + `ROLLBACK`，零生产写入）实测通过 4 类边界语义校验：
+  - 跨字段拼接防误命中（`title='alpha'`, `summary='beta'` 不被 `"alpha beta"` 误命中）+ `trashed` 排除 + `exclude` 排除；
+  - 字面特殊字符 `%` / `_` / `\` / `'` 转义精准匹配且 `content_preview` 保留原文；
+  - 跨字段分散 `include` 合并命中 + `pending` 可见；
+  - 窄字段过滤（仅查 `title/summary/keywords` 时不命中仅存于 `content` 的词）。
+
+### 2. 5,000 条 × ~2,500 字符增长样本 `EXPLAIN (ANALYZE, BUFFERS)` 对比（PG 服务端执行时间）
+
+| 场景 | 旧 SQL 计划与执行时间 | 新 SQL 计划与执行时间 | 提速倍数 |
+|---|---:|---:|---:|
+| **1. 全字段双词** (`mem012_needle` + `migration_plan`, 25/5000 命中) | `Seq Scan` · **774.75 ms** | `Bitmap Index Scan on all_text GIN` (0.21 ms) + Heap (2.05 ms) · **25.47 ms** | **30.4x** |
+| **2. 窄字段 `title+summary`** (25/5000 命中) | `BitmapOr(title, summary)` · **1.71 ms** | `BitmapOr(title, summary)` · **1.36 ms** | **1.26x** |
+| **3. 高命中单词** (`common_topic`, 600/5000 命中) | `Seq Scan` (323.68 ms) · **908.25 ms** | `Bitmap Index Scan on all_text GIN` (0.31 ms) + Heap (**21.04 ms**) · **596.52 ms** | 扫描 **15.4x** / 总计 **1.52x** |
+| **4. 2 字中文词** (`规则`, 40/5000 命中) | `Seq Scan` (376.08 ms) · **413.77 ms** | `Seq Scan` (274.80 ms) · **364.68 ms** | **1.13x** |
+
+> 关键发现与评估结论：
+> 1. **`pg_trgm` GIN 陷阱已验证修复**：`all_text ILIKE ALL(ARRAY[...])` 无法命中 `gin_trgm_ops`；改为逐项标量 `m.all_text ILIKE E'...' AND ...` 后，场景 1 与场景 3 立即从全表 `Seq Scan` 切换为单张 `all_text` GIN 交集扫描（扫描提速 **15x–30x+**）。
+> 2. **高命中场景剩余耗时拆解**：场景 3 扫描仅需 `21 ms`，剩余 `~575 ms` 来自对 600 行 2,500 字符正文计算 `similarity(left(content_text, 4000), query)`；后续若高命中热查询增多，可进一步收敛正文初排相似度前缀长度。
+> 3. **1~2 字中文短词评估（Plan 2.3）**：只读核查目标库 `pg_available_extensions` 仅含 `pg_trgm 1.6` 与 `vector 0.8.7`（无 `pg_bigm`）；当前 `claude` 库仅 7 条记录（最大正文 996 字符），无需改库镜像。若未来单 profile 超过数千条长文且高频查 1~2 字中文，建议在 Phase 4 常驻服务内存索引或 PG 镜像集成 `pg_bigm` 中解决。
+
+### 3. 端到端真实查询复测（`claude` profile，`target/release/mem_012`）
+
+| 场景 | Phase 0 基线 | Phase 1 实测 | **Phase 2 实测** | 对比 Phase 0 | 返回校验 |
+|---|---:|---:|---:|---:|---|
+| **C1** 窄过滤 `title,summary` | 6,112 ms | 999 ms | **815 ms** | **7.5x** | `state=success, error=null, count=1` |
+| **D** 零命中查询 | 9,776 ms | 984 ms | **782 ~ 824 ms** | **11.9x ~ 12.5x** | `state=success, error=null, count=0` |
+| **F** 注入与特殊字符载荷 (`'%_\`) | — | — | **784 ~ 828 ms** | — | `state=success, error=null, count=0`（安全拦截） |
+| **B** 2 字中文 `"规则"` | 6,582 ms | 1,701 ms | **1,071 ~ 1,848 ms** | **3.6x ~ 6.1x** | `state=success, error=null, count=1` |
+| **A2** 典型全字段（热连） | 9,716 ms | 1,273 ms | **1,374 ~ 2,159 ms** | **4.5x ~ 7.1x** | `state=success, error=null, count=2`（受跨洋网络抖动影响） |
+| **E** 非法空 `query` 参数 | 先跨洋建连 | 11.24 ms | **13.42 ms** | **本地秒拒** | `exit=1, Error: "query 不能为空"` |
+
+> 路线 K 改走 Simple Query（1 RTT）后，无抖动场景（`C1` / `D` / `F`）端到端已稳定压至 **`~782 ~ 828 ms`**（较 Phase 1 再省下 **~200 ms ≈ 1 次跨洋 RTT**，较 Phase 0 最高提速 **12.5x**）；剩余耗时已触及本地 CLI 跨洋直连 PG 的物理光速底线（3 RTT × ~250 ms）。
+
