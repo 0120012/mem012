@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Release version, for example 2.4.0 or v2.4.0
+        description: Release version, for example 1.0.0 or v1.0.0
         required: true
         type: string
       previous_release_tag:
