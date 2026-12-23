@@ -208,6 +208,7 @@ fn try_add_budgeted_window(
     windows: &mut Vec<(usize, usize)>,
     start: usize,
     end: usize,
+    anchor: Option<(usize, usize)>,
     budget: usize,
 ) {
     let used = total_covered_bytes(windows);
@@ -215,12 +216,35 @@ fn try_add_budgeted_window(
     if remaining < RERANK_MIN_WINDOW_BYTES {
         return;
     }
-    let (s, mut e) = snap_window_bounds(content, start, end);
+    let (mut s, mut e) = snap_window_bounds(content, start, end);
     if e <= s {
         return;
     }
     if e - s > remaining {
-        e = floor_char_boundary(content, s + remaining);
+        if let Some((anchor_s, anchor_e)) = anchor {
+            let anchor_s = floor_char_boundary(content, anchor_s).clamp(s, e);
+            let anchor_e = ceil_char_boundary(content, anchor_e).clamp(anchor_s, e);
+            let anchor_len = anchor_e.saturating_sub(anchor_s);
+            if anchor_len >= remaining {
+                s = anchor_s;
+                e = floor_char_boundary(content, anchor_s.saturating_add(remaining)).max(anchor_s);
+            } else {
+                let extra = remaining - anchor_len;
+                let left_pad = extra / 2;
+                let mut new_s = anchor_s.saturating_sub(left_pad).max(s);
+                let mut new_e = new_s.saturating_add(remaining).min(e);
+                if new_e < anchor_e {
+                    new_e = anchor_e;
+                    new_s = new_e.saturating_sub(remaining).max(s);
+                } else if new_e == e {
+                    new_s = e.saturating_sub(remaining).max(s);
+                }
+                s = ceil_char_boundary(content, new_s).min(anchor_s);
+                e = floor_char_boundary(content, new_e).max(anchor_e);
+            }
+        } else {
+            e = floor_char_boundary(content, s + remaining);
+        }
         if e <= s {
             return;
         }
@@ -279,7 +303,7 @@ fn extract_rerank_content<'a>(
             break;
         }
         if e - s <= remaining {
-            try_add_budgeted_window(content, &mut windows, s, e, RERANK_CONTENT_BUDGET_BYTES);
+            try_add_budgeted_window(content, &mut windows, s, e, None, RERANK_CONTENT_BUDGET_BYTES);
         } else {
             // 单块超预算时优先围绕块内关键词命中点截取，无命中则取块头
             let mut matched_in_chunk = false;
@@ -287,12 +311,26 @@ fn extract_rerank_content<'a>(
                 if let Some(&(hs, he)) = spans.iter().find(|&&(hs, he)| hs >= s && he <= e) {
                     let ws = hs.saturating_sub(RERANK_KEYWORD_WINDOW_RADIUS_BYTES).max(s);
                     let we = he.saturating_add(RERANK_KEYWORD_WINDOW_RADIUS_BYTES).min(e);
-                    try_add_budgeted_window(content, &mut windows, ws, we, RERANK_CONTENT_BUDGET_BYTES);
+                    try_add_budgeted_window(
+                        content,
+                        &mut windows,
+                        ws,
+                        we,
+                        Some((hs, he)),
+                        RERANK_CONTENT_BUDGET_BYTES,
+                    );
                     matched_in_chunk = true;
                 }
             }
             if !matched_in_chunk {
-                try_add_budgeted_window(content, &mut windows, s, s + remaining, RERANK_CONTENT_BUDGET_BYTES);
+                try_add_budgeted_window(
+                    content,
+                    &mut windows,
+                    s,
+                    s + remaining,
+                    None,
+                    RERANK_CONTENT_BUDGET_BYTES,
+                );
             }
         }
     }
@@ -305,6 +343,7 @@ fn extract_rerank_content<'a>(
                 &mut windows,
                 hs.saturating_sub(RERANK_KEYWORD_WINDOW_RADIUS_BYTES),
                 he.saturating_add(RERANK_KEYWORD_WINDOW_RADIUS_BYTES),
+                Some((hs, he)),
                 RERANK_CONTENT_BUDGET_BYTES,
             );
         }
@@ -316,6 +355,7 @@ fn extract_rerank_content<'a>(
                 &mut windows,
                 hs.saturating_sub(RERANK_KEYWORD_WINDOW_RADIUS_BYTES),
                 he.saturating_add(RERANK_KEYWORD_WINDOW_RADIUS_BYTES),
+                Some((hs, he)),
                 RERANK_CONTENT_BUDGET_BYTES,
             );
         }
@@ -327,6 +367,7 @@ fn extract_rerank_content<'a>(
                 &mut windows,
                 hs.saturating_sub(RERANK_KEYWORD_WINDOW_RADIUS_BYTES),
                 he.saturating_add(RERANK_KEYWORD_WINDOW_RADIUS_BYTES),
+                Some((hs, he)),
                 RERANK_CONTENT_BUDGET_BYTES,
             );
         }
@@ -459,16 +500,39 @@ fn is_retryable_readonly_db_error(error: &sqlx::Error) -> bool {
 async fn fetch_all_readonly_with_retry(
     pool: &sqlx::PgPool,
     sql: &str,
+    is_tx_batch: bool,
 ) -> Result<Vec<sqlx::postgres::PgRow>, sqlx::Error> {
-    // What：对只读 Simple Query 在连接层瞬断时透明重试一次。
-    // Why：常驻本地 daemon 关闭了借前探活以省 247ms RTT，空闲后偶遇 NAT/PgBouncer 断连需自动重连恢复。
-    match sqlx::raw_sql(sql).fetch_all(pool).await {
-        Ok(rows) => Ok(rows),
-        Err(error) if is_retryable_readonly_db_error(&error) => {
-            sqlx::raw_sql(sql).fetch_all(pool).await
+    // What：执行只读 Simple Query，连接瞬断重试一次；含显式事务的批处理出错时清理事务状态再归还连接池。
+    // Why：raw_sql 里的 BEGIN 报错会跳过 COMMIT，不显式 ROLLBACK/关闭连接会把 aborted 事务放回 PgPool 引发 25P02。
+    for attempt in 0..2 {
+        let mut conn = match pool.acquire().await {
+            Ok(conn) => conn,
+            Err(error) if attempt == 0 && is_retryable_readonly_db_error(&error) => continue,
+            Err(error) => return Err(error),
+        };
+        match sqlx::Executor::fetch_all(&mut *conn, sqlx::raw_sql(sql)).await {
+            Ok(rows) => return Ok(rows),
+            Err(error) => {
+                let retryable = is_retryable_readonly_db_error(&error);
+                if retryable {
+                    let _ = conn.close().await;
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return Err(error);
+                }
+                if is_tx_batch
+                    && sqlx::Executor::execute(&mut *conn, sqlx::raw_sql("ROLLBACK"))
+                        .await
+                        .is_err()
+                {
+                    let _ = conn.close().await;
+                }
+                return Err(error);
+            }
         }
-        Err(error) => Err(error),
     }
+    unreachable!("两轮尝试必返回结果或错误")
 }
 
 struct SearchOutcome {
@@ -500,6 +564,9 @@ fn merge_recalls(
                 exhausted = false;
                 if let Some(&idx) = index_by_uuid.get(&candidate.memory_uuid) {
                     let existing = &mut results[idx];
+                    if existing.content_preview.is_none() {
+                        existing.content_preview = candidate.content_preview;
+                    }
                     for range in candidate.vector_range {
                         if !existing.vector_range.contains(&range) {
                             existing.vector_range.push(range);
@@ -851,7 +918,7 @@ async fn search_literal_candidates(
     // What：通过单往返 Simple Query 从 memory_search_index 召回字面候选并组装重排文档。
     // Why：消除 Parse+Describe 跨洋 RTT、动态 $bool 死分支与全量 concat_ws/预览计算。
     let sql = build_literal_search_sql(plan)?;
-    let rows = fetch_all_readonly_with_retry(context.profile_pool, &sql).await?;
+    let rows = fetch_all_readonly_with_retry(context.profile_pool, &sql, false).await?;
     let mut results = Vec::with_capacity(rows.len());
     for row in rows {
         let memory_uuid: String = row.try_get(0)?;
@@ -889,6 +956,33 @@ async fn search_literal_candidates(
     })
 }
 
+fn vector_guard_preamble_sql(chunk_budget: i32, dimension: i32, model_literal: &str) -> String {
+    // What：在只读事务中加表级 ACCESS SHARE 锁、设置 HNSW 搜索宽度，并核验表维度与已存模型一致。
+    // Why：阻止并发换表撕裂，且通过 LIMIT 1 O(1) 采样识别同维度异模型配置错误，避免静默零召回与全表扫描。
+    format!(
+        r#"
+        BEGIN READ ONLY;
+        LOCK TABLE memory_embeddings IN ACCESS SHARE MODE;
+        SET LOCAL hnsw.ef_search = {chunk_budget};
+        DO $$ BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_attribute a
+                WHERE a.attrelid = 'memory_embeddings'::regclass
+                  AND a.attname = 'embedding'
+                  AND a.atttypid = 'vector'::regtype
+                  AND NOT a.attisdropped
+                  AND a.atttypmod = {dimension}
+            ) OR EXISTS (
+                SELECT 1 FROM (SELECT embedding_model FROM memory_embeddings LIMIT 1) sample
+                WHERE sample.embedding_model IS DISTINCT FROM {model_literal}
+            ) THEN
+                RAISE EXCEPTION 'embedding 配置与当前向量表不一致';
+            END IF;
+        END $$;
+        "#
+    )
+}
+
 fn build_combined_cached_recall_sql(
     plan: &SearchPlan,
     settings: &crate::config::EmbeddingSettings,
@@ -913,22 +1007,10 @@ fn build_combined_cached_recall_sql(
     let rerank_content = if field_enabled("content") { "content_text" } else { "''::text" };
     let rerank_recall_when = if field_enabled("recall_when") { "recall_when_text" } else { "''::text" };
     let chunk_budget = CANDIDATE_BUDGET * 4;
+    let preamble = vector_guard_preamble_sql(chunk_budget, dimension, &model_literal);
     Ok(format!(
         r#"
-        BEGIN READ ONLY;
-        SET LOCAL hnsw.ef_search = {chunk_budget};
-        DO $$ BEGIN
-            IF NOT EXISTS (
-                SELECT 1 FROM pg_attribute a
-                WHERE a.attrelid = 'memory_embeddings'::regclass
-                  AND a.attname = 'embedding'
-                  AND a.atttypid = 'vector'::regtype
-                  AND NOT a.attisdropped
-                  AND a.atttypmod = {dimension}
-            ) THEN
-                RAISE EXCEPTION 'embedding 配置维度与当前向量表不一致';
-            END IF;
-        END $$;
+        {preamble}
         WITH
         v_scoped AS MATERIALIZED (
             SELECT e.memory_uuid, u.updated_at, e.chunk_index,
@@ -998,7 +1080,7 @@ async fn search_combined_cached_recall(
     embedding: &[f32],
 ) -> ToolResult<(SearchOutcome, SearchOutcome)> {
     let sql = build_combined_cached_recall_sql(plan, settings, embedding)?;
-    let rows = fetch_all_readonly_with_retry(context.profile_pool, &sql).await?;
+    let rows = fetch_all_readonly_with_retry(context.profile_pool, &sql, true).await?;
     let mut keyword_results = Vec::new();
     let mut vector_results = Vec::new();
     for row in rows {
@@ -1095,22 +1177,10 @@ async fn search_embedding_fallback(
     let rerank_content = if field_enabled("content") { "content_text" } else { "''::text" };
     let rerank_recall_when = if field_enabled("recall_when") { "recall_when_text" } else { "''::text" };
     let chunk_budget = CANDIDATE_BUDGET * 4;
+    let preamble = vector_guard_preamble_sql(chunk_budget, dimension, &model_literal);
     let sql = format!(
         r#"
-        BEGIN READ ONLY;
-        SET LOCAL hnsw.ef_search = {chunk_budget};
-        DO $$ BEGIN
-            IF NOT EXISTS (
-                SELECT 1 FROM pg_attribute a
-                WHERE a.attrelid = 'memory_embeddings'::regclass
-                  AND a.attname = 'embedding'
-                  AND a.atttypid = 'vector'::regtype
-                  AND NOT a.attisdropped
-                  AND a.atttypmod = {dimension}
-            ) THEN
-                RAISE EXCEPTION 'embedding 配置维度与当前向量表不一致';
-            END IF;
-        END $$;
+        {preamble}
         WITH scoped AS MATERIALIZED (
             SELECT e.memory_uuid, u.updated_at, e.chunk_index,
                 e.content_start_byte, e.content_end_byte, e.title_path,
@@ -1141,7 +1211,7 @@ async fn search_embedding_fallback(
         "#,
         max_distance = settings.fallback_max_distance,
     );
-    let rows = fetch_all_readonly_with_retry(context.profile_pool, &sql).await?;
+    let rows = fetch_all_readonly_with_retry(context.profile_pool, &sql, true).await?;
     let mut results = Vec::with_capacity(rows.len());
     for row in rows {
         let memory_uuid: String = row.try_get(0)?;
@@ -1407,6 +1477,39 @@ mod tests {
         assert_eq!(ids, vec!["u1", "u2", "u3"]);
         assert_eq!(merged[0].vector_range, vec![hit]);
         assert_eq!(merged[0].matched_fields, vec!["title", "summary"]);
+
+        // 向量排在关键词前时，双命中仍应保留关键词路的 content_preview
+        let v_first = test_candidate("u_dual");
+        let mut k_second = test_candidate("u_dual");
+        k_second.matched_fields = vec!["content".to_string()];
+        k_second.content_preview = Some("命中的正文预览".to_string());
+        let k_other = test_candidate("u_other");
+        let (merged2, _) = merge_recalls(
+            Ok(SearchOutcome { results: vec![k_other, k_second], rerank: false, errors: vec![] }),
+            Ok(SearchOutcome { results: vec![v_first], rerank: false, errors: vec![] }),
+        );
+        let dual = merged2.iter().find(|c| c.memory_uuid == "u_dual").unwrap();
+        assert_eq!(dual.content_preview.as_deref(), Some("命中的正文预览"));
+        assert_eq!(dual.matched_fields, vec!["content"]);
+    }
+
+    #[test]
+    fn extract_rerank_content_keeps_keyword_match_when_remaining_budget_is_narrow() {
+        // What：剩余预算小于窗口半径（如 300B < 360B）时，裁剪窗口仍必须包含命中词本身。
+        // Why：避免从左边界硬截断导致整窗只保留关键词之前的无关文本。
+        let vec_chunk = "A".repeat(2700);
+        let gap = "B".repeat(2300);
+        let needle = "UNIQUE_NEEDLE_5000";
+        let tail = "C".repeat(1000);
+        let doc = format!("{vec_chunk}{gap}{needle}{tail}");
+        let ranges = vec![VectorHitRange {
+            start_byte: 0,
+            end_byte: vec_chunk.len(),
+            title_path: String::new(),
+        }];
+        let cropped = extract_rerank_content(&doc, &ranges, &[needle.to_string()], "查找关键证据");
+        assert!(cropped.contains(needle), "剩余预算不足 360B 时不应丢失命中关键词");
+        assert!(cropped.len() <= RERANK_CONTENT_BUDGET_BYTES + 128);
     }
 
     #[test]
@@ -1546,7 +1649,9 @@ mod tests {
         };
         let sql = build_combined_cached_recall_sql(&plan, &settings, &[0.5, -0.5]).unwrap();
         assert!(sql.contains("BEGIN READ ONLY;"));
+        assert!(sql.contains("LOCK TABLE memory_embeddings IN ACCESS SHARE MODE;"));
         assert!(sql.contains("SET LOCAL hnsw.ef_search = 160;"));
+        assert!(sql.contains("SELECT embedding_model FROM memory_embeddings LIMIT 1"));
         assert!(sql.contains("UNION ALL"));
         assert!(sql.contains("SELECT * FROM k_rows"));
         assert!(sql.contains("SELECT * FROM v_rows"));

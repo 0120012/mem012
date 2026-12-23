@@ -201,7 +201,10 @@ fn fit_rerank_chunk_end<'a>(
     while lo <= hi {
         let mid = lo + (hi - lo) / 2;
         let (text, count) = measure(mid)?;
-        if !text.is_empty() && count <= RERANK_MAX_PAIR_TOKENS {
+        if text.is_empty() {
+            // Why：相邻零宽/共享偏移 token 产生空切片，必须向右推进 lo，不能误缩 hi。
+            lo = mid + 1;
+        } else if count <= RERANK_MAX_PAIR_TOKENS {
             best = Some((mid, text, count));
             lo = mid + 1;
         } else {
@@ -355,8 +358,8 @@ fn normalize_results(
 mod tests {
     use super::{
         RERANK_MAX_BATCH_CHUNKS, RERANK_MAX_BATCH_TOKENS, RERANK_MAX_PAIR_TOKENS,
-        RERANK_TOKENIZER_BYTES, fast_pack_rerank_batches, load_rerank_tokenizer,
-        split_rerank_document,
+        RERANK_TOKENIZER_BYTES, fast_pack_rerank_batches, fit_rerank_chunk_end,
+        load_rerank_tokenizer, split_rerank_document,
     };
 
     #[test]
@@ -408,6 +411,31 @@ mod tests {
         // 单篇超过 4096B 安全上界时回退到真实分词器
         let oversized = vec!["a".repeat(5000)];
         assert!(fast_pack_rerank_batches(query, &oversized).is_none());
+    }
+
+    #[test]
+    fn fit_rerank_chunk_end_advances_past_zero_length_shared_offsets() {
+        // What：当二分中点落到共享起点的空切片时，应向右推进找到合法非空切分。
+        // Why：防止 SentencePiece 零宽 token 导致二分向左侧空区间收缩并误报预算不足。
+        let tokenizer = load_rerank_tokenizer("BAAI/bge-reranker-v2-m3").unwrap();
+        let long_tail = "word ".repeat(9000);
+        let doc = format!("ok {long_tail}");
+        // 前 6 个偏移全部共享起点 0，第 7 个在字节 3（"ok "），末尾超出 8192 token
+        let offsets = vec![
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            (3, 8),
+            (doc.len(), doc.len()),
+        ];
+        let (end, text, count) =
+            fit_rerank_chunk_end(tokenizer, "查询", &doc, &offsets, 0, 0, offsets.len()).unwrap();
+        assert_eq!(end, 6);
+        assert_eq!(text, "ok ");
+        assert!(count <= RERANK_MAX_PAIR_TOKENS);
     }
 
     #[test]

@@ -1,11 +1,13 @@
 #[cfg(unix)]
 mod unix_impl {
     use std::collections::HashMap;
-    use std::os::unix::fs::PermissionsExt;
+    use std::fs::{File, OpenOptions, TryLockError};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::Stdio;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant, UNIX_EPOCH};
 
     use serde::{Deserialize, Serialize};
@@ -13,18 +15,21 @@ mod unix_impl {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{UnixListener, UnixStream};
     use tokio::sync::{Notify, RwLock};
+    use tokio::task::JoinSet;
 
     use crate::config::{Config, EmbeddingSettings, RerankSettings};
 
     const DAEMON_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
     const DAEMON_IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+    const DAEMON_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
     const DAEMON_PG_MAX_CONNECTIONS: u32 = 2;
     const DAEMON_PG_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
     const DAEMON_PG_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(8);
     const CLIENT_CONNECT_TIMEOUT: Duration = Duration::from_millis(80);
     const CLIENT_SPAWN_WAIT_BUDGET: Duration = Duration::from_millis(300);
     const CLIENT_SPAWN_POLL_INTERVAL: Duration = Duration::from_millis(15);
-    const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(30);
+    // Why：须高于 daemon 内部最坏串行超时（embedding 2x10s+0.2s + rerank 15s = 35.2s），避免客户端提前超时并重跑。
+    const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(45);
 
     #[derive(Serialize, Deserialize)]
     struct DaemonRequest {
@@ -50,7 +55,9 @@ mod unix_impl {
         embedding_settings: Option<EmbeddingSettings>,
         rerank_settings: Option<RerankSettings>,
         fingerprint: String,
+        owner_uid: u32,
         socket_path: PathBuf,
+        lock_file: Mutex<Option<File>>,
         pools: RwLock<HashMap<String, sqlx::PgPool>>,
         started_at: Instant,
         last_activity_secs: AtomicU64,
@@ -64,9 +71,14 @@ mod unix_impl {
                 .store(self.started_at.elapsed().as_secs(), Ordering::Relaxed);
         }
 
-        fn remove_socket_once(&self) {
+        fn release_socket_and_lock(&self) {
+            // What：先删除已绑定 socket，再释放独占文件锁。
+            // Why：确保热重启时新 daemon 拿到锁后 socket 路径立即可用，且旧进程排空期间不会误删新 socket。
             if !self.socket_removed.swap(true, Ordering::AcqRel) {
                 let _ = std::fs::remove_file(&self.socket_path);
+            }
+            if let Ok(mut guard) = self.lock_file.lock() {
+                guard.take();
             }
         }
 
@@ -101,6 +113,13 @@ mod unix_impl {
         }
     }
 
+    fn current_euid() -> std::io::Result<u32> {
+        // What：通过匿名 UnixSocket pair 的内核 peer_cred 获取当前进程有效 UID。
+        // Why：不引入 libc 依赖也不触碰文件系统，跨 macOS/Linux 准确获取 euid。
+        let (a, _b) = UnixStream::pair()?;
+        Ok(a.peer_cred()?.uid())
+    }
+
     fn file_stamp(path: &Path) -> String {
         let Ok(meta) = std::fs::metadata(path) else {
             return "missing".to_string();
@@ -124,22 +143,60 @@ mod unix_impl {
         format!("{}|{}|{}", env!("CARGO_PKG_VERSION"), exe_stamp, cfg_stamp)
     }
 
-    pub(crate) fn daemon_socket_path(config_path: &Path) -> PathBuf {
-        // What：按规范化配置文件路径哈希生成用户私有 Unix Socket 路径。
-        // Why：隔离不同 config.toml 实例，并将路径长度控制在 macOS sun_path 104 字节限制内。
-        let canonical = std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
-        let hash = format!("{:x}", Sha256::digest(canonical.to_string_lossy().as_bytes()));
-        let base_dir = std::env::var_os("HOME")
-            .filter(|value| !value.is_empty())
-            .map(|home| PathBuf::from(home).join(".cache").join("mem012"))
-            .unwrap_or_else(|| std::env::temp_dir().join("mem012"));
-        base_dir.join(format!("search-{}.sock", &hash[..16]))
+    fn private_runtime_dir_from_env(
+        xdg_runtime_dir: Option<std::ffi::OsString>,
+        home: Option<std::ffi::OsString>,
+    ) -> Option<PathBuf> {
+        if let Some(dir) = xdg_runtime_dir.filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(dir).join("mem012"));
+        }
+        home.filter(|v| !v.is_empty())
+            .map(|h| PathBuf::from(h).join(".cache").join("mem012"))
     }
 
-    fn ensure_socket_dir(socket_path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = socket_path.parent() {
-            std::fs::create_dir_all(parent)?;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    pub(crate) fn daemon_socket_path(config_path: &Path) -> Option<PathBuf> {
+        // What：优先在 XDG_RUNTIME_DIR 或 HOME 下按配置路径哈希生成用户私有 Unix Socket 路径。
+        // Why：拒绝落入共享 /tmp 防多用户劫持，同时控制路径长度满足 macOS sun_path 104 字节上限。
+        let base_dir = private_runtime_dir_from_env(
+            std::env::var_os("XDG_RUNTIME_DIR"),
+            std::env::var_os("HOME"),
+        )?;
+        let canonical =
+            std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
+        let hash = format!(
+            "{:x}",
+            Sha256::digest(canonical.to_string_lossy().as_bytes())
+        );
+        Some(base_dir.join(format!("search-{}.sock", &hash[..16])))
+    }
+
+    fn ensure_secure_socket_dir(socket_path: &Path, expected_uid: u32) -> std::io::Result<()> {
+        // What：创建并强校验 socket 父目录为当前用户独占的真实 0700 目录。
+        // Why：防止多用户环境下符号链接或宽权限目录导致 socket 劫持或 bind-to-chmod 窗口越权访问。
+        let parent = socket_path.parent().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "socket 路径缺少父目录")
+        })?;
+        std::fs::create_dir_all(parent)?;
+        let meta = std::fs::symlink_metadata(parent)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "daemon socket 目录不是安全目录",
+            ));
+        }
+        if meta.uid() != expected_uid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "daemon socket 目录属主不匹配",
+            ));
+        }
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        let checked = std::fs::symlink_metadata(parent)?;
+        if checked.mode() & 0o077 != 0 || checked.uid() != expected_uid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "daemon socket 目录权限校验失败",
+            ));
         }
         Ok(())
     }
@@ -148,29 +205,34 @@ mod unix_impl {
         config: Config,
         config_path: &Path,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        // What：启动本机常驻搜索 daemon，通过 0600 Unix Socket 复用热连接池、HTTP 客户端、分词器与向量缓存。
-        // Why：消除短命 CLI 每次跨洋建连、单连接串行与退出 close 往返，空闲 30 分钟自动优雅退出。
-        let socket_path = daemon_socket_path(config_path);
-        ensure_socket_dir(&socket_path)?;
-        let fingerprint = runtime_fingerprint(config_path);
+        // What：以独占文件锁启动本机常驻搜索 daemon，通过 0600 Unix Socket 复用连接池、HTTP 客户端与缓存。
+        // Why：消除并发启动删活 socket 竞态，并在退出前排空在途检索任务后再优雅关闭连接池。
+        let owner_uid = current_euid()?;
+        let socket_path = daemon_socket_path(config_path)
+            .ok_or("未设置 XDG_RUNTIME_DIR 或 HOME，拒绝在共享目录启动 daemon")?;
+        ensure_secure_socket_dir(&socket_path, owner_uid)?;
+
+        let lock_path = socket_path.with_extension("lock");
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&lock_path)?;
+        match lock_file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Ok(()),
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
 
         if socket_path.exists() {
-            if tokio::time::timeout(CLIENT_CONNECT_TIMEOUT, UnixStream::connect(&socket_path))
-                .await
-                .is_ok_and(|res| res.is_ok())
-            {
-                return Ok(());
-            }
             let _ = std::fs::remove_file(&socket_path);
         }
 
-        let listener = match UnixListener::bind(&socket_path) {
-            Ok(listener) => listener,
-            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => return Ok(()),
-            Err(error) => return Err(error.into()),
-        };
-        let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+        let listener = UnixListener::bind(&socket_path)?;
+        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
 
+        let fingerprint = runtime_fingerprint(config_path);
         let embedding_settings = config.embedding_settings();
         let rerank_settings = config.rerank_settings();
         let state = Arc::new(DaemonState {
@@ -178,7 +240,9 @@ mod unix_impl {
             embedding_settings,
             rerank_settings,
             fingerprint,
+            owner_uid,
             socket_path,
+            lock_file: Mutex::new(Some(lock_file)),
             pools: RwLock::new(HashMap::new()),
             started_at: Instant::now(),
             last_activity_secs: AtomicU64::new(0),
@@ -206,7 +270,9 @@ mod unix_impl {
             signal_state.shutdown.notify_one();
         });
 
+        let mut active_tasks = JoinSet::new();
         loop {
+            while active_tasks.try_join_next().is_some() {}
             tokio::select! {
                 _ = state.shutdown.notified() => break,
                 accepted = listener.accept() => {
@@ -214,7 +280,7 @@ mod unix_impl {
                         Ok((stream, _)) => {
                             state.touch();
                             let conn_state = Arc::clone(&state);
-                            tokio::spawn(async move {
+                            active_tasks.spawn(async move {
                                 handle_connection(conn_state, stream).await;
                             });
                         }
@@ -224,7 +290,11 @@ mod unix_impl {
             }
         }
 
-        state.remove_socket_once();
+        state.release_socket_and_lock();
+        let _ = tokio::time::timeout(DAEMON_DRAIN_TIMEOUT, async {
+            while active_tasks.join_next().await.is_some() {}
+        })
+        .await;
         state.close_all_pools().await;
         Ok(())
     }
@@ -239,6 +309,12 @@ mod unix_impl {
     }
 
     async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) {
+        let peer_ok = stream
+            .peer_cred()
+            .is_ok_and(|cred| cred.uid() == state.owner_uid);
+        if !peer_ok {
+            return;
+        }
         let (reader, mut writer) = stream.into_split();
         let mut line = String::new();
         let mut buf_reader = BufReader::new(reader);
@@ -248,52 +324,70 @@ mod unix_impl {
         if !read_ok {
             return;
         }
-        let response = match serde_json::from_str::<DaemonRequest>(line.trim()) {
+        let (response, trigger_shutdown) = match serde_json::from_str::<DaemonRequest>(line.trim())
+        {
             Ok(req) => handle_request(&state, req).await,
-            Err(error) => DaemonResponse {
-                ok: false,
-                stale: false,
-                payload: None,
-                error: Some(format!("无效请求载荷: {error}")),
-            },
+            Err(error) => (
+                DaemonResponse {
+                    ok: false,
+                    stale: false,
+                    payload: None,
+                    error: Some(format!("无效请求载荷: {error}")),
+                },
+                false,
+            ),
         };
         if let Ok(mut encoded) = serde_json::to_string(&response) {
             encoded.push('\n');
-            let _ = tokio::time::timeout(CLIENT_IO_TIMEOUT, writer.write_all(encoded.as_bytes())).await;
+            let _ =
+                tokio::time::timeout(CLIENT_IO_TIMEOUT, writer.write_all(encoded.as_bytes())).await;
+            let _ = writer.flush().await;
             let _ = writer.shutdown().await;
         }
         state.touch();
+        // Why：必须等 stale 响应写入并 flush 后再唤醒主循环退出，避免客户端收到 0 字节 EOF 跳过重启。
+        if trigger_shutdown {
+            state.shutdown.notify_one();
+        }
     }
 
-    async fn handle_request(state: &DaemonState, req: DaemonRequest) -> DaemonResponse {
+    async fn handle_request(state: &DaemonState, req: DaemonRequest) -> (DaemonResponse, bool) {
         if req.fingerprint != state.fingerprint {
-            // Why：先移除旧 socket 再返回 stale，保证 CLI 立即拉起的新 daemon 不会与旧进程发生路径竞争。
-            state.remove_socket_once();
-            state.shutdown.notify_one();
-            return DaemonResponse {
-                ok: false,
-                stale: true,
-                payload: None,
-                error: None,
-            };
+            // Why：先移除旧 socket 并释放文件锁再返回 stale，保证 CLI 拉起的新 daemon 无竞态绑定。
+            state.release_socket_and_lock();
+            return (
+                DaemonResponse {
+                    ok: false,
+                    stale: true,
+                    payload: None,
+                    error: None,
+                },
+                true,
+            );
         }
         if req.op != "search_memory" {
-            return DaemonResponse {
-                ok: false,
-                stale: false,
-                payload: None,
-                error: Some(format!("不支持的 daemon 操作: {}", req.op)),
-            };
+            return (
+                DaemonResponse {
+                    ok: false,
+                    stale: false,
+                    payload: None,
+                    error: Some(format!("不支持的 daemon 操作: {}", req.op)),
+                },
+                false,
+            );
         }
         let pool = match state.pool_for(&req.profile).await {
             Ok(pool) => pool,
             Err(error) => {
-                return DaemonResponse {
-                    ok: false,
-                    stale: false,
-                    payload: None,
-                    error: Some(error),
-                };
+                return (
+                    DaemonResponse {
+                        ok: false,
+                        stale: false,
+                        payload: None,
+                        error: Some(error),
+                    },
+                    false,
+                );
             }
         };
         let context = crate::tools::ToolContext {
@@ -307,7 +401,7 @@ mod unix_impl {
             rerank_settings: state.rerank_settings.as_ref(),
             reset_db: state.config.reset_db(),
         };
-        match crate::tools::execute_search_memory(&context, &req.params).await {
+        let response = match crate::tools::execute_search_memory(&context, &req.params).await {
             Ok(payload) => DaemonResponse {
                 ok: true,
                 stale: false,
@@ -320,15 +414,18 @@ mod unix_impl {
                 payload: None,
                 error: Some(error.to_string()),
             },
-        }
+        };
+        (response, false)
     }
 
     fn spawn_background_daemon() -> bool {
         let Ok(exe) = std::env::current_exe() else {
             return false;
         };
+        // Why：脱离调用方进程组（process_group(0)），避免父 shell 或 Agent runner 清理进程组时误杀共享 daemon。
         std::process::Command::new(exe)
             .arg("daemon")
+            .process_group(0)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -387,11 +484,13 @@ mod unix_impl {
         params: &serde_json::Value,
     ) -> Result<Option<serde_json::Value>, Box<dyn std::error::Error>> {
         // What：优先通过本机 Unix Socket daemon 执行 search_memory，版本过期自动重启一次。
-        // Why：任何通道故障返回 Ok(None) 以静默降级至直连 CLI，确保 100% 可用。
+        // Why：无私有目录或任何通道故障均返回 Ok(None) 以静默降级至直连 CLI，确保 100% 可用。
         if std::env::var_os("MEM012_NO_DAEMON").is_some_and(|v| !v.is_empty() && v != "0") {
             return Ok(None);
         }
-        let socket_path = daemon_socket_path(config_path);
+        let Some(socket_path) = daemon_socket_path(config_path) else {
+            return Ok(None);
+        };
         let request = DaemonRequest {
             op: "search_memory".to_string(),
             fingerprint: runtime_fingerprint(config_path),
@@ -423,13 +522,25 @@ mod unix_impl {
 
     #[cfg(test)]
     mod tests {
-        use super::{daemon_socket_path, runtime_fingerprint};
+        use super::{
+            current_euid, daemon_socket_path, ensure_secure_socket_dir,
+            private_runtime_dir_from_env, runtime_fingerprint,
+        };
+        use std::ffi::OsString;
+        use std::os::unix::fs::PermissionsExt;
         use std::path::Path;
 
         #[test]
-        fn socket_path_isolates_configs_and_fits_unix_sun_path_limit() {
-            let p1 = daemon_socket_path(Path::new("/tmp/mem012_a/config.toml"));
-            let p2 = daemon_socket_path(Path::new("/tmp/mem012_b/config.toml"));
+        fn socket_path_isolates_configs_and_refuses_shared_tmp_without_env() {
+            assert!(private_runtime_dir_from_env(None, None).is_none());
+            assert_eq!(
+                private_runtime_dir_from_env(Some(OsString::from("/run/user/1000")), None)
+                    .unwrap()
+                    .to_string_lossy(),
+                "/run/user/1000/mem012"
+            );
+            let p1 = daemon_socket_path(Path::new("/tmp/mem012_a/config.toml")).unwrap();
+            let p2 = daemon_socket_path(Path::new("/tmp/mem012_b/config.toml")).unwrap();
             assert_ne!(p1, p2);
             assert!(
                 p1.to_string_lossy().len() < 100,
@@ -437,6 +548,28 @@ mod unix_impl {
                 p1.display()
             );
             assert!(p1.file_name().unwrap().to_string_lossy().ends_with(".sock"));
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn ensure_secure_socket_dir_enforces_0700_and_rejects_symlinks() {
+            let uid = current_euid().unwrap();
+            let base = std::env::temp_dir().join(format!(
+                "mem012_sec_dir_test_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&base);
+            let real_dir = base.join("real");
+            let sock = real_dir.join("search.sock");
+            ensure_secure_socket_dir(&sock, uid).unwrap();
+            assert_eq!(
+                std::fs::symlink_metadata(&real_dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+
+            let link_dir = base.join("link");
+            std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+            assert!(ensure_secure_socket_dir(&link_dir.join("search.sock"), uid).is_err());
+            let _ = std::fs::remove_dir_all(&base);
         }
 
         #[test]
