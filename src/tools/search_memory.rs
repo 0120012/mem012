@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use serde::Deserialize;
 use sqlx::Row;
 
-type ToolResult<T> = Result<T, Box<dyn std::error::Error>>;
+type ToolResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 // 候选预算独立于最终 limit；在小规模 tune 验收后冻结，质量范围见验收记录。
 const CANDIDATE_BUDGET: i32 = 40;
@@ -443,8 +443,32 @@ fn build_query_term_patterns(query: &str) -> Vec<String> {
     patterns
 }
 
-pub(crate) fn validate_request_args(args: &serde_json::Value) -> ToolResult<()> {
-    parse_search_request(args).map(|_| ())
+pub(crate) fn validate_request_args(args: &serde_json::Value) -> Result<(), Box<dyn std::error::Error>> {
+    parse_search_request(args)
+        .map(|_| ())
+        .map_err(|error| -> Box<dyn std::error::Error> { error })
+}
+
+fn is_retryable_readonly_db_error(error: &sqlx::Error) -> bool {
+    matches!(
+        error,
+        sqlx::Error::Io(_) | sqlx::Error::Protocol(_) | sqlx::Error::PoolTimedOut
+    )
+}
+
+async fn fetch_all_readonly_with_retry(
+    pool: &sqlx::PgPool,
+    sql: &str,
+) -> Result<Vec<sqlx::postgres::PgRow>, sqlx::Error> {
+    // What：对只读 Simple Query 在连接层瞬断时透明重试一次。
+    // Why：常驻本地 daemon 关闭了借前探活以省 247ms RTT，空闲后偶遇 NAT/PgBouncer 断连需自动重连恢复。
+    match sqlx::raw_sql(sql).fetch_all(pool).await {
+        Ok(rows) => Ok(rows),
+        Err(error) if is_retryable_readonly_db_error(&error) => {
+            sqlx::raw_sql(sql).fetch_all(pool).await
+        }
+        Err(error) => Err(error),
+    }
 }
 
 struct SearchOutcome {
@@ -497,22 +521,52 @@ fn merge_recalls(
     (results, errors)
 }
 
-pub async fn run(context: &super::ToolContext<'_>, args: &serde_json::Value) -> ToolResult<()> {
-    // What：串联 search_memory 的参数、召回、重排和响应阶段。
-    // Why：先固定执行骨架，避免后续实现时把输入校验、查询和输出格式混在一起。
+pub async fn run(
+    context: &super::ToolContext<'_>,
+    args: &serde_json::Value,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let response = execute(context, args)
+        .await
+        .map_err(|error| -> Box<dyn std::error::Error> { error })?;
+    println!("{response}");
+    Ok(())
+}
+
+pub(crate) async fn execute(
+    context: &super::ToolContext<'_>,
+    args: &serde_json::Value,
+) -> ToolResult<serde_json::Value> {
+    // What：串联 search_memory 的参数、召回、重排和响应组装，返回规范 JSON 对象。
+    // Why：查询向量已缓存时合并两路 SQL 为单次 1 RTT；否则并行发字面 SQL 与 embedding HTTP。
     let request = parse_search_request(args)?;
     let plan = build_search_plan(context, request)?;
-    let (keyword, vector) = tokio::join!(
-        search_literal_candidates(context, &plan),
-        search_embedding_fallback(context, &plan)
-    );
+    let (keyword, vector) = if let Some(settings) = context.embedding_settings
+        && let Some(embedding) =
+            crate::provider::embedding::cached_embedding_interactive(settings, &plan.semantic_query)
+    {
+        match search_combined_cached_recall(context, &plan, settings, &embedding).await {
+            Ok((k, v)) => (Ok(k), Ok(v)),
+            Err(error) => {
+                eprintln!("search_memory combined_cached_recall_fallback: {error}");
+                tokio::join!(
+                    search_literal_candidates(context, &plan),
+                    search_embedding_fallback(context, &plan)
+                )
+            }
+        }
+    } else {
+        tokio::join!(
+            search_literal_candidates(context, &plan),
+            search_embedding_fallback(context, &plan)
+        )
+    };
     let (results, errors) = merge_recalls(keyword, vector);
     let mut outcome = SearchOutcome { results, errors, rerank: false };
     if outcome.results.len() > 1 {
         outcome = rerank_candidates(context, &plan, outcome).await?;
     }
     outcome.results.truncate(plan.effective_limit as usize);
-    print_search_response(context, outcome).await
+    Ok(build_search_response(context.profile, outcome))
 }
 
 fn parse_search_request(args: &serde_json::Value) -> ToolResult<SearchRequest> {
@@ -797,9 +851,7 @@ async fn search_literal_candidates(
     // What：通过单往返 Simple Query 从 memory_search_index 召回字面候选并组装重排文档。
     // Why：消除 Parse+Describe 跨洋 RTT、动态 $bool 死分支与全量 concat_ws/预览计算。
     let sql = build_literal_search_sql(plan)?;
-    let rows = sqlx::raw_sql(&sql)
-        .fetch_all(context.profile_pool)
-        .await?;
+    let rows = fetch_all_readonly_with_retry(context.profile_pool, &sql).await?;
     let mut results = Vec::with_capacity(rows.len());
     for row in rows {
         let memory_uuid: String = row.try_get(0)?;
@@ -837,6 +889,184 @@ async fn search_literal_candidates(
     })
 }
 
+fn build_combined_cached_recall_sql(
+    plan: &SearchPlan,
+    settings: &crate::config::EmbeddingSettings,
+    embedding: &[f32],
+) -> ToolResult<String> {
+    // What：在查询向量已缓存时，将字面召回与向量召回合并为单次 1 RTT Simple Query 批处理。
+    // Why：避免在跨洋隧道或 PgBouncer pool_size=1 下支付两次串行 RTT，并减半网络尾延迟概率。
+    let dimension = i32::try_from(settings.dimension)
+        .ok()
+        .filter(|value| (1..=2000).contains(value))
+        .ok_or("配置中的 embedding 维度超出范围")?;
+    if settings.model.trim().is_empty()
+        || !(0.0..=2.0).contains(&settings.fallback_max_distance)
+    {
+        return Err("embedding 配置无效".into());
+    }
+    let literal_sql = build_literal_search_sql(plan)?;
+    let vector = format_vector_literal(embedding)?;
+    let model_literal = sql_escape_string(&settings.model)?;
+    let field_enabled = |name: &str| plan.fields.iter().any(|field| field == name);
+    let rerank_keywords = if field_enabled("keywords") { "keywords_text" } else { "''::text" };
+    let rerank_content = if field_enabled("content") { "content_text" } else { "''::text" };
+    let rerank_recall_when = if field_enabled("recall_when") { "recall_when_text" } else { "''::text" };
+    let chunk_budget = CANDIDATE_BUDGET * 4;
+    Ok(format!(
+        r#"
+        BEGIN READ ONLY;
+        SET LOCAL hnsw.ef_search = {chunk_budget};
+        DO $$ BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_attribute a
+                WHERE a.attrelid = 'memory_embeddings'::regclass
+                  AND a.attname = 'embedding'
+                  AND a.atttypid = 'vector'::regtype
+                  AND NOT a.attisdropped
+                  AND a.atttypmod = {dimension}
+            ) THEN
+                RAISE EXCEPTION 'embedding 配置维度与当前向量表不一致';
+            END IF;
+        END $$;
+        WITH
+        v_scoped AS MATERIALIZED (
+            SELECT e.memory_uuid, u.updated_at, e.chunk_index,
+                e.content_start_byte, e.content_end_byte, e.title_path,
+                (e.embedding <=> '{vector}'::vector) AS distance
+            FROM memory_embeddings e
+            JOIN memory_units u ON u.uuid = e.memory_uuid AND u.revision = e.source_revision
+            WHERE e.embedding_model = {model_literal} AND e.embedding_dimension = {dimension}
+                AND u.status IN ('active', 'pending')
+            ORDER BY e.embedding <=> '{vector}'::vector
+            LIMIT {chunk_budget}
+        ),
+        k_rows AS (
+            SELECT 'k'::text AS route, row_number() OVER ()::bigint AS ord,
+                memory_uuid, title_text, status, summary_text,
+                content_preview, matched_fields, score, updated_at,
+                keywords_text, content_text, recall_when_text,
+                ARRAY[]::bigint[] AS chunk_starts,
+                ARRAY[]::bigint[] AS chunk_ends,
+                ARRAY[]::text[] AS chunk_titles
+            FROM ({literal_sql}) k_sub
+        ),
+        v_rows AS (
+            SELECT 'v'::text AS route, row_number() OVER ()::bigint AS ord,
+                v_sub.*
+            FROM (
+                SELECT memory_uuid::text AS memory_uuid, title_text, status, summary_text,
+                    NULL::text AS content_preview, ARRAY[]::text[] AS matched_fields,
+                    (1 - distance)::real AS score, memories.updated_at::text AS updated_at,
+                    {rerank_keywords} AS keywords_text,
+                    {rerank_content} AS content_text,
+                    {rerank_recall_when} AS recall_when_text,
+                    memories.chunk_starts, memories.chunk_ends, memories.chunk_titles
+                FROM (
+                    SELECT memory_uuid, min(distance) AS distance, max(updated_at) AS updated_at,
+                        (array_agg(content_start_byte ORDER BY distance ASC, chunk_index ASC))[1:{VECTOR_HIT_CHUNKS_PER_MEMORY}] AS chunk_starts,
+                        (array_agg(content_end_byte ORDER BY distance ASC, chunk_index ASC))[1:{VECTOR_HIT_CHUNKS_PER_MEMORY}] AS chunk_ends,
+                        (array_agg(title_path ORDER BY distance ASC, chunk_index ASC))[1:{VECTOR_HIT_CHUNKS_PER_MEMORY}] AS chunk_titles
+                    FROM v_scoped WHERE distance <= {max_distance} GROUP BY memory_uuid
+                ) memories
+                JOIN memory_search_index USING (memory_uuid)
+                WHERE status IN ('active', 'pending')
+                ORDER BY distance ASC, title_text ASC, memory_uuid ASC
+                LIMIT {CANDIDATE_BUDGET}
+            ) v_sub
+        )
+        SELECT route, memory_uuid, title_text, status, summary_text,
+            content_preview, matched_fields, score, updated_at,
+            keywords_text, content_text, recall_when_text,
+            chunk_starts, chunk_ends, chunk_titles
+        FROM (
+            SELECT * FROM k_rows
+            UNION ALL
+            SELECT * FROM v_rows
+        ) combined
+        ORDER BY route ASC, ord ASC;
+        COMMIT;
+        "#,
+        max_distance = settings.fallback_max_distance,
+    ))
+}
+
+async fn search_combined_cached_recall(
+    context: &super::ToolContext<'_>,
+    plan: &SearchPlan,
+    settings: &crate::config::EmbeddingSettings,
+    embedding: &[f32],
+) -> ToolResult<(SearchOutcome, SearchOutcome)> {
+    let sql = build_combined_cached_recall_sql(plan, settings, embedding)?;
+    let rows = fetch_all_readonly_with_retry(context.profile_pool, &sql).await?;
+    let mut keyword_results = Vec::new();
+    let mut vector_results = Vec::new();
+    for row in rows {
+        let route: String = row.try_get(0)?;
+        let memory_uuid: String = row.try_get(1)?;
+        let title_norm: String = row.try_get(2)?;
+        let status: String = row.try_get(3)?;
+        let summary: String = row.try_get(4)?;
+        let content_preview: Option<String> = row.try_get(5)?;
+        let matched_fields: Vec<String> = row.try_get(6)?;
+        let score: f32 = row.try_get(7)?;
+        let updated_at: String = row.try_get(8)?;
+        let keywords: String = row.try_get(9)?;
+        let content: String = row.try_get(10)?;
+        let recall_when: String = row.try_get(11)?;
+        let chunk_starts: Vec<i64> = row.try_get(12)?;
+        let chunk_ends: Vec<i64> = row.try_get(13)?;
+        let chunk_titles: Vec<String> = row.try_get(14)?;
+        let vector_range = chunk_starts
+            .into_iter()
+            .zip(chunk_ends)
+            .zip(chunk_titles)
+            .filter_map(|((start, end), title_path)| {
+                let start_byte = usize::try_from(start).ok()?;
+                let end_byte = usize::try_from(end).ok()?;
+                (end_byte > start_byte).then_some(VectorHitRange {
+                    start_byte,
+                    end_byte,
+                    title_path,
+                })
+            })
+            .collect();
+        let candidate = SearchCandidate {
+            memory_uuid,
+            title_norm,
+            status,
+            summary,
+            content_preview,
+            matched_fields,
+            score,
+            updated_at,
+            vector_range,
+            rerank_source: RerankSource {
+                keywords,
+                content,
+                recall_when,
+            },
+        };
+        if route == "k" {
+            keyword_results.push(candidate);
+        } else {
+            vector_results.push(candidate);
+        }
+    }
+    Ok((
+        SearchOutcome {
+            rerank: false,
+            errors: Vec::new(),
+            results: keyword_results,
+        },
+        SearchOutcome {
+            rerank: false,
+            errors: Vec::new(),
+            results: vector_results,
+        },
+    ))
+}
+
 async fn search_embedding_fallback(
     context: &super::ToolContext<'_>,
     plan: &SearchPlan,
@@ -857,8 +1087,7 @@ async fn search_embedding_fallback(
         settings,
         &plan.semantic_query,
     )
-    .await
-    .map_err(|error| -> Box<dyn std::error::Error> { error })?;
+    .await?;
     let vector = format_vector_literal(&embedding)?;
     let model_literal = sql_escape_string(&settings.model)?;
     let field_enabled = |name: &str| plan.fields.iter().any(|field| field == name);
@@ -912,9 +1141,7 @@ async fn search_embedding_fallback(
         "#,
         max_distance = settings.fallback_max_distance,
     );
-    let rows = sqlx::raw_sql(&sql)
-        .fetch_all(context.profile_pool)
-        .await?;
+    let rows = fetch_all_readonly_with_retry(context.profile_pool, &sql).await?;
     let mut results = Vec::with_capacity(rows.len());
     for row in rows {
         let memory_uuid: String = row.try_get(0)?;
@@ -1025,12 +1252,9 @@ fn apply_rerank_results(
     results
 }
 
-async fn print_search_response(
-    context: &super::ToolContext<'_>,
-    outcome: SearchOutcome,
-) -> ToolResult<()> {
-    // What：直接输出两路召回携带的候选字段。
-    // Why：以召回时的可见状态为准，避免输出阶段额外查询工作态。
+fn build_search_response(profile: &str, outcome: SearchOutcome) -> serde_json::Value {
+    // What：将两路召回携带的候选字段组装为规范的 search_memory JSON 响应。
+    // Why：以召回时的可见状态为准，避免输出阶段额外查询工作态，并供 CLI 与 daemon 共享。
     let rerank = outcome.rerank;
     let failed = outcome.errors.contains(&"keyword_recall_failed")
         && outcome.errors.contains(&"vector_recall_failed");
@@ -1061,30 +1285,26 @@ async fn print_search_response(
         })
         .collect::<Vec<_>>();
     let count = results.len();
-    println!(
-        "{}",
-        serde_json::json!({
-            "state": if failed { "error" } else { "success" },
-            "tool": "search_memory",
-            "data": {
-                "results": results,
-                "count": count
-            },
-            "error": error,
-            "profile": context.profile
-        })
-    );
-    Ok(())
+    serde_json::json!({
+        "state": if failed { "error" } else { "success" },
+        "tool": "search_memory",
+        "data": {
+            "results": results,
+            "count": count
+        },
+        "error": error,
+        "profile": profile
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         RERANK_CONTENT_BUDGET_BYTES, RerankSource, SearchCandidate, SearchOutcome, SearchPlan,
-        SearchTermsPlan, VectorHitRange, apply_rerank_results, build_literal_search_sql,
-        build_query_term_patterns, build_semantic_query, extract_rerank_content,
-        format_rerank_document, format_vector_literal, merge_recalls, parse_search_request,
-        sql_escape_string,
+        SearchTermsPlan, VectorHitRange, apply_rerank_results, build_combined_cached_recall_sql,
+        build_literal_search_sql, build_query_term_patterns, build_semantic_query,
+        extract_rerank_content, format_rerank_document, format_vector_literal,
+        is_retryable_readonly_db_error, merge_recalls, parse_search_request, sql_escape_string,
     };
     use crate::provider::rerank::RerankResult;
 
@@ -1300,6 +1520,39 @@ mod tests {
             build_query_term_patterns("  Mem012   MEM012 100%_\\x "),
             vec!["%Mem012%".to_string(), "%100\\%\\_\\\\x%".to_string()]
         );
+    }
+
+    #[test]
+    fn combined_cached_recall_sql_and_retry_classifier_work() {
+        let plan = SearchPlan {
+            query: "mem012 索引".to_string(),
+            semantic_query: "mem012 索引".to_string(),
+            effective_limit: 5,
+            fields: vec!["title".to_string(), "summary".to_string()],
+            terms: SearchTermsPlan {
+                all: vec!["mem012".to_string()],
+                none: Vec::new(),
+                any: Vec::new(),
+            },
+        };
+        let settings = crate::config::EmbeddingSettings {
+            api: "http://example".into(),
+            api_type: "embeddings".into(),
+            key: String::new(),
+            model: "BAAI/bge-m3".into(),
+            dimension: 2,
+            fallback_max_distance: 0.5,
+            proxy: None,
+        };
+        let sql = build_combined_cached_recall_sql(&plan, &settings, &[0.5, -0.5]).unwrap();
+        assert!(sql.contains("BEGIN READ ONLY;"));
+        assert!(sql.contains("SET LOCAL hnsw.ef_search = 160;"));
+        assert!(sql.contains("UNION ALL"));
+        assert!(sql.contains("SELECT * FROM k_rows"));
+        assert!(sql.contains("SELECT * FROM v_rows"));
+        assert!(sql.contains("COMMIT;"));
+        assert!(is_retryable_readonly_db_error(&sqlx::Error::PoolTimedOut));
+        assert!(!is_retryable_readonly_db_error(&sqlx::Error::RowNotFound));
     }
 
     fn test_candidate(title_norm: &str) -> SearchCandidate {

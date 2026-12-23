@@ -12,6 +12,7 @@ mod search_memory;
 mod update_memory;
 
 pub(crate) use create_memory::create as create_memory_for_api;
+pub(crate) use search_memory::execute as execute_search_memory;
 
 pub struct ToolContext<'a> {
     // Why：工具执行只操作当前 profile，连接池生命周期应由 main 持有。

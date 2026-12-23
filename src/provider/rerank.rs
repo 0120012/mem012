@@ -244,8 +244,11 @@ async fn request_chunked_rerank(
         }
     };
     let mut scores = vec![f32::NEG_INFINITY; documents.len()];
-    let batch_scores: Vec<Vec<(usize, f32)>> = stream::iter(batches)
+    let batch_futs: Vec<_> = batches
+        .into_iter()
         .map(|batch| score_rerank_batch(settings, query, batch))
+        .collect();
+    let batch_scores: Vec<Vec<(usize, f32)>> = stream::iter(batch_futs)
         .buffer_unordered(RERANK_BATCH_CONCURRENCY)
         .try_collect()
         .await?;

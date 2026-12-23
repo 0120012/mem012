@@ -31,10 +31,10 @@ Rerank:                                  [免分词快路径/单次分词 + 仅�
 - **质量红线**：所有检索语义（大小写不敏感、`include` 全部命中、`exclude` 任一排除、`filters` 字段约束、可见态 `active`/`pending`、物理代与模型/维度一致性）不得静默破坏；以 `docs/search_memory_quality_cases.json` 与现有 Rust 单测作为回归底线。
 - **数据安全**：不输出密钥、凭据或真实记忆正文；涉及 DB schema/约束变更须先只读核查并在测试库或单 profile 试点验证。
 - **阶段门禁（执行对应 Phase 前须与用户确认）**：
-  - [ ] **门禁 A（口径与基线）**：确认 100x 口径（端到端 wall-clock vs 本地+DB），是否先跑一次真实分段计时剖析并产出 `docs/report/2026-12-22/search_memory_perf_baseline.md`。
-  - [ ] **门禁 B（Schema 演进）**：是否允许为 `memory_search_index` 增加 `updated_at` 列、以及为 `memory_embeddings` 引入模型 `CHECK` 约束或单行元数据以消除全表扫描。
-  - [ ] **门禁 C（Rerank 片段与超时策略）**：是否允许启用 `vector_range`/关键词窗口裁剪长文重排输入，以及将交互式 `search_memory` 的超时/重试与后台回填（180s / `[5,20,60]s`）拆离。
-  - [ ] **门禁 D（架构级常驻复用）**：是否允许 CLI `search_memory` 优先走常驻 `mem012 server`（或本机 daemon）复用连接池、HTTP Keep-Alive、Tokenizer 与可选查询缓存。
+  - [x] **门禁 A（口径与基线）**：已完成真实分段计时剖析并产出 `docs/report/2026-12-22/search_memory_perf_baseline.md`。
+  - [x] **门禁 B（Schema 演进）**：已确认不修改 9 库 schema，以单往返 `pg_attribute` 校验 + 主键 `JOIN memory_units` 实现零迁移提速。
+  - [x] **门禁 C（Rerank 片段与超时策略）**：已确认 3000 B 短文直通 / 长文分级裁剪、并发度 4、及交互式短超时（10s/15s）隔离。
+  - [x] **门禁 D（架构级常驻复用）**：已确认暂不改动 `mem012 server`，采用纯本地按需懒启 Unix Socket Daemon + 零脏读 Query Embedding 缓存 + 1 RTT 合并查询（服务端接口留待后续升级方向）。
 
 ---
 
@@ -42,7 +42,7 @@ Rerank:                                  [免分词快路径/单次分词 + 仅�
 
 ### Phase 0：真实基线剖析（先量化，再动刀）
 - [x] 在临时诊断分支或可开关的计时输出中，测量单次 `search_memory` 9 个阶段的真实毫秒耗时（进程启动/配置解析、PG 建连、路线 K、`read_current_embedding_config`、Embedding HTTP、HNSW 事务、`build_rerank_documents`、Tokenizer 加载与分词、Rerank HTTP）。
-- [x] 将基线数据、样本特征与各段耗时占比固化到 [search_memory_perf_baseline.md](../../report/2026-12-22/search_memory_perf_baseline.md)，确定每阶段收益上限。
+- [x] 将基线数据、样本特征与各段耗时占比固化到 [search_memory_perf_baseline.md](../../../report/2026-12-22/search_memory_perf_baseline.md)，确定每阶段收益上限。
 
 ### Phase 1：消除 P0 阻断与零语义风险提速（纯代码/协议，不改架构）
 - [x] **1.0 消除 `sqlx` 跨洋协议放大（Phase 0 新发现 P0）**（`src/main.rs`, `src/tools/search_memory.rs`）
@@ -87,12 +87,15 @@ Rerank:                                  [免分词快路径/单次分词 + 仅�
   - 将 `can_bypass_rerank_tokenizer` 升级为 `fast_pack_rerank_batches`（`Cow::Borrowed` 零拷贝）：只要每篇 pair ≤ 4096 B，即便超过 40 篇或总量超过 16 KB 也直接免分词贪心分批，彻底跳过 16 MB Tokenizer 冷解析。
   - 用 `futures_util::stream::buffer_unordered(4)` 替换 `pending` + `paired_scores` + `tokio::try_join!` 双批硬同步屏障，消除批次间等待空洞。
 
-### Phase 4：架构级常驻复用与缓存（冲刺端到端 100x，依赖门禁 D）
-- [ ] **4.1 复用常驻 `mem012 server` / 本机 Daemon 执行 `search_memory`**
-  - 在 `src/api/` 增加受鉴权的内部搜索接口（或本机 Unix Domain Socket 入口），复用意图明确的 `AppState`（常驻 `PgPool` + 常驻 `reqwest::Client` Keep-Alive + 常驻内存 `Tokenizer` + PG Prepared Statement 缓存）。
-  - CLI `search_memory` 优先走常驻通道，失败时按策略回退直连或明确报错。
-- [ ] **4.2 热点查询缓存（可选）**
-  - 在常驻服务层引入有界 TTL/LRU 的 Query Embedding 缓存（规避相同/高频查询重复请求远端 Embedding API），并在需要时评估只读搜索投影的轻量内存缓存（配合写入 revision 失效）。
+### Phase 4：纯本地常驻 Daemon 与 Query Embedding 缓存（依赖门禁 D；服务端模式留作未来升级方向）
+- [x] **4.1 本机懒启 Unix Domain Socket Daemon**（`src/daemon.rs`, `src/main.rs`, `src/parse.rs`, `src/tools/search_memory.rs`, `src/tools/mod.rs`, `Cargo.toml`）
+  - 抽离 `search_memory::execute` 供直连 CLI 与本地 Daemon 共用，并为只读 SQL 增加空闲断连自动重试 1 次。
+  - 新增内部 `daemon` 子命令，通过用户私有 Unix Socket（目录 `0700`、socket `0600`，按 `config.toml` 规范路径哈希隔离）常驻复用每 profile 热 `PgPool(max=2, idle=120s, test_before_acquire=false)`、Keep-Alive `reqwest::Client` 与常驻 16 MB `Tokenizer`。
+  - 引入 `(version, exe_len, exe_mtime, config_mtime)` 运行期指纹：重编译或修改配置自动淘汰旧 daemon 并重启；空闲 30 分钟或收到 SIGINT/SIGTERM 优雅关闭连接池并清理 socket；任何 UDS 不可用或设置 `MEM012_NO_DAEMON=1` 时静默降级直连 CLI。
+- [x] **4.2 Query Embedding 进程内缓存 + 1 RTT 合并召回**（`src/provider/embedding.rs`, `src/tools/search_memory.rs`）
+  - 在 `provider::embedding` 引入有界 LRU+TTL（256 条 / 30 min）的 Query Embedding 缓存（确定性纯函数，零脏读风险）。
+  - 命中 Query Embedding 缓存时，通过 `search_combined_cached_recall` 将字面与向量两路合并为**单次 1 RTT Simple Query (`UNION ALL`)**，彻底消除跨洋双 RTT 与 PgBouncer 单连接排队；异常时自动回退至两路独立召回以保留故障隔离语义。
+  - 按门禁 D 决策暂不做短 TTL 搜索结果缓存，保持 100% 强一致实时查询。
 
 ---
 

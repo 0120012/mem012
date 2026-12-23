@@ -1,4 +1,6 @@
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use tokio::sync::Semaphore;
@@ -14,6 +16,97 @@ const EMBEDDING_RETRY_DELAYS: [u64; 3] = [5, 20, 60];
 // Why：交互式检索需要快速失败降级，不能复用后台迁移 85s 退避与 180s 超时。
 const INTERACTIVE_EMBEDDING_TIMEOUT: Duration = Duration::from_secs(10);
 const INTERACTIVE_EMBEDDING_RETRY_DELAYS: [Duration; 1] = [Duration::from_millis(200)];
+// Why：同模型对同一 query 的向量是确定性纯函数，无脏读风险；有界 LRU+TTL 可在常驻进程中省去重复远程调用。
+const QUERY_EMBEDDING_CACHE_MAX_ENTRIES: usize = 256;
+const QUERY_EMBEDDING_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+
+#[derive(Clone, Hash, Eq, PartialEq)]
+struct QueryEmbeddingCacheKey {
+    api: String,
+    api_type: String,
+    model: String,
+    dimension: usize,
+    input: String,
+}
+
+struct QueryEmbeddingCacheEntry {
+    vector: Vec<f32>,
+    created_at: Instant,
+    last_used_at: Instant,
+}
+
+#[derive(Default)]
+struct QueryEmbeddingCache {
+    entries: HashMap<QueryEmbeddingCacheKey, QueryEmbeddingCacheEntry>,
+}
+
+impl QueryEmbeddingCache {
+    fn get(&mut self, key: &QueryEmbeddingCacheKey, now: Instant, ttl: Duration) -> Option<Vec<f32>> {
+        let expired = self
+            .entries
+            .get(key)
+            .is_some_and(|entry| now.duration_since(entry.created_at) >= ttl);
+        if expired {
+            self.entries.remove(key);
+            return None;
+        }
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used_at = now;
+        Some(entry.vector.clone())
+    }
+
+    fn insert(
+        &mut self,
+        key: QueryEmbeddingCacheKey,
+        vector: Vec<f32>,
+        now: Instant,
+        max_entries: usize,
+        ttl: Duration,
+    ) {
+        if max_entries == 0 {
+            return;
+        }
+        if !self.entries.contains_key(&key) && self.entries.len() >= max_entries {
+            self.entries
+                .retain(|_, entry| now.duration_since(entry.created_at) < ttl);
+            if self.entries.len() >= max_entries
+                && let Some(oldest_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used_at)
+                    .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(
+            key,
+            QueryEmbeddingCacheEntry {
+                vector,
+                created_at: now,
+                last_used_at: now,
+            },
+        );
+    }
+}
+
+fn query_embedding_cache() -> &'static Mutex<QueryEmbeddingCache> {
+    static CACHE: OnceLock<Mutex<QueryEmbeddingCache>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn query_embedding_cache_key(
+    settings: &crate::config::EmbeddingSettings,
+    input: &str,
+) -> QueryEmbeddingCacheKey {
+    QueryEmbeddingCacheKey {
+        api: settings.api.clone(),
+        api_type: settings.api_type.clone(),
+        model: settings.model.clone(),
+        dimension: settings.dimension,
+        input: input.to_string(),
+    }
+}
 
 pub(crate) fn embedding_request_wait(recent: &mut std::collections::VecDeque<(std::time::Instant, u32)>, rpm: u32, tpm: u32, tokens: u32, now: std::time::Instant) -> Result<Duration, &'static str> {
     // What：核对最近 60 秒的请求和 token 额度，允许时登记，否则返回等待时长。
@@ -289,19 +382,48 @@ pub async fn request_embedding(
     request_embedding_with_policy(settings, input, None, &delays).await
 }
 
+pub(crate) fn cached_embedding_interactive(
+    settings: &crate::config::EmbeddingSettings,
+    input: &str,
+) -> Option<Vec<f32>> {
+    // What：只读查询进程内 Query Embedding 缓存。
+    // Why：命中时可在 search_memory 中把字面与向量两路合并为单次 1 RTT 数据库往返。
+    let cache_key = query_embedding_cache_key(settings, input);
+    query_embedding_cache()
+        .lock()
+        .ok()
+        .and_then(|mut cache| cache.get(&cache_key, Instant::now(), QUERY_EMBEDDING_CACHE_TTL))
+}
+
 pub async fn request_embedding_interactive(
     settings: &crate::config::EmbeddingSettings,
     input: &str,
 ) -> Result<Vec<f32>, Box<dyn std::error::Error + Send + Sync>> {
-    // What：交互式检索专用 embedding 入口，采用短超时（10s）与至多 1 次短退避（200ms）。
-    // Why：搜索链路远端抖动应快速降级返回关键词候选，避免阻塞用户数分钟。
-    request_embedding_with_policy(
+    // What：交互式检索专用 embedding 入口，先查进程内有界 LRU/TTL 缓存，未命中则短超时请求并回填。
+    // Why：常驻进程中重复/相近 query 零网络往返；远端抖动时短超时快速降级返回关键词候选。
+    let cache_key = query_embedding_cache_key(settings, input);
+    if let Ok(mut cache) = query_embedding_cache().lock()
+        && let Some(cached) = cache.get(&cache_key, Instant::now(), QUERY_EMBEDDING_CACHE_TTL)
+    {
+        return Ok(cached);
+    }
+    let vector = request_embedding_with_policy(
         settings,
         input,
         Some(INTERACTIVE_EMBEDDING_TIMEOUT),
         &INTERACTIVE_EMBEDDING_RETRY_DELAYS,
     )
-    .await
+    .await?;
+    if let Ok(mut cache) = query_embedding_cache().lock() {
+        cache.insert(
+            cache_key,
+            vector.clone(),
+            Instant::now(),
+            QUERY_EMBEDDING_CACHE_MAX_ENTRIES,
+            QUERY_EMBEDDING_CACHE_TTL,
+        );
+    }
+    Ok(vector)
 }
 
 async fn request_embedding_with_policy(
@@ -577,6 +699,32 @@ mod tests {
         let (chunks, discarded) = chunk_input(&overflow);
         assert_eq!(chunks.len(), MAX_EMBED_CHUNKS);
         assert_eq!(discarded, 3);
+    }
+
+    #[test]
+    fn query_embedding_cache_handles_ttl_and_lru_eviction() {
+        use super::{QueryEmbeddingCache, QueryEmbeddingCacheKey};
+        let mut cache = QueryEmbeddingCache::default();
+        let ttl = super::Duration::from_secs(60);
+        let t0 = super::Instant::now();
+        let key = |input: &str| QueryEmbeddingCacheKey {
+            api: "http://api".into(),
+            api_type: "embeddings".into(),
+            model: "bge-m3".into(),
+            dimension: 2,
+            input: input.into(),
+        };
+
+        cache.insert(key("a"), vec![1.0, 0.0], t0, 2, ttl);
+        cache.insert(key("b"), vec![0.0, 1.0], t0 + super::Duration::from_secs(1), 2, ttl);
+        // 访问 a 刷新 LRU，使 b 成为最久未用
+        assert_eq!(cache.get(&key("a"), t0 + super::Duration::from_secs(2), ttl), Some(vec![1.0, 0.0]));
+        cache.insert(key("c"), vec![0.5, 0.5], t0 + super::Duration::from_secs(3), 2, ttl);
+        assert!(cache.get(&key("b"), t0 + super::Duration::from_secs(4), ttl).is_none());
+        assert_eq!(cache.get(&key("a"), t0 + super::Duration::from_secs(4), ttl), Some(vec![1.0, 0.0]));
+        assert_eq!(cache.get(&key("c"), t0 + super::Duration::from_secs(4), ttl), Some(vec![0.5, 0.5]));
+        // TTL 到期自动淘汰
+        assert!(cache.get(&key("a"), t0 + super::Duration::from_secs(60), ttl).is_none());
     }
 
     #[test]

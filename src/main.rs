@@ -1,5 +1,6 @@
 mod api;
 mod config;
+mod daemon;
 mod parse;
 mod provider;
 mod psql;
@@ -47,7 +48,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let cli_args = parse::parse_cli_args()?;
 
-    // Why：server 是常驻 HTTP 模式，需要多线程运行时；其余短命 CLI 使用单线程运行时即可。
+    // Why：server 是常驻 HTTP 模式，需要多线程运行时；daemon 只需 2 线程承载并发本地检索；短命 CLI 用单线程即可。
     if cli_args.command.as_deref() == Some("server") {
         let address = config.server_addr();
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -59,6 +60,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             config.cleanup_sweep_interval_minutes(),
         ));
         return Ok(());
+    }
+    if cli_args.command.as_deref() == Some("daemon") {
+        let config_path = config::config_path("config.toml");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        return runtime.block_on(daemon::run_daemon(config, &config_path));
     }
 
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -95,6 +104,20 @@ async fn run_cli_async(
         .database_url(profile)
         .ok_or("未找到指定 profile")?;
     let prepared_command = prepare_profile_command(config, cli_args)?;
+    // What：search_memory 在建立直连数据库前优先复用本机 Unix Socket daemon。
+    // Why：常驻热连接池与查询向量缓存可消除冷建连、单连串行和 close 往返；不可用时静默回退直连。
+    if let PreparedProfileCommand::Tool {
+        ref request_args, ..
+    } = prepared_command
+        && request_args.get("tool").and_then(serde_json::Value::as_str) == Some("search_memory")
+        && let Some(params) = request_args.get("params")
+    {
+        let config_path = config::config_path("config.toml");
+        if let Some(response) = daemon::try_search_memory(&config_path, profile, params).await? {
+            println!("{response}");
+            return Ok(());
+        }
+    }
     // What：CLI 复用单连接池、关闭借前探活，并将获取连接的等待上限设为 8 秒。
     // Why：短命 CLI 刚建连即刻执行，关闭 test_before_acquire 可省去每次查询前额外 1 次跨洋 PING RTT。
     let pool_options = sqlx::postgres::PgPoolOptions::new()

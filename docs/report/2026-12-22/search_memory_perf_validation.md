@@ -1,6 +1,6 @@
 # `search_memory` 性能优化验收报告
 
-- **关联计划**：[search_memory_100x_perf_plan.md](../../cook/2026-12-22/search_memory_100x_perf_plan.md)
+- **关联计划**：[search_memory_100x_perf_plan.md](../../.arcchive/plan/2026-12-22/search_memory_100x_perf_plan.md)
 - **基线报告**：[search_memory_perf_baseline.md](search_memory_perf_baseline.md)
 - **测试目标**：`target/release/mem_012`（release 构建，目标 profile `claude`，无 `[PROF]` 插桩）
 
@@ -93,5 +93,43 @@
 | **B / C1 / D** 无 Rerank 场景 | `state=success, error=null`（`1 / 1 / 0` 条） | 980 ~ 1,317 ms | 延迟到 `rerank_candidates` 组装，无 rerank 零文档格式化开销 |
 
 > 结论：Phase 3 彻底消除了长文档与大候选数（41~80 篇）触发 16 MB 分词器冷解析（+720 ms）与远程 Cross-Encoder 超长推理放大的退化风险，并消除了双批重排波次屏障。由于短命 CLI 跨洋直连 PG 已触及物理光速 RTT 下限，下一步进入 **Phase 4（复用同机房常驻 `mem012 server` + 热点缓存）** 即可把剩余跨洋多跳压缩至单次请求乃至毫秒级，冲刺 **30x–100x+**。
+
+---
+
+## Phase 4 验收结果（2026-12-23，纯本地 CLI 常驻 Daemon + Query Embedding 缓存 + 1 RTT 合并召回）
+
+### 1. 单元、构建与安全/可靠性验证
+- `cargo test --quiet`：**139 passed, 0 failed, 2 ignored**；`cargo build --release --quiet` 与 `git diff --check` 通过，零新增告警。
+- 新增单测：
+  - `provider::embedding::tests::query_embedding_cache_handles_ttl_and_lru_eviction`（TTL 过期与 LRU 淘汰）；
+  - `daemon::unix_impl::tests::socket_path_isolates_configs_and_fits_unix_sun_path_limit`（按配置路径隔离且满足 macOS 104B `sun_path` 上限）；
+  - `daemon::unix_impl::tests::runtime_fingerprint_changes_when_config_changes`（配置变更自动失效指纹）；
+  - `tools::search_memory::tests::combined_cached_recall_sql_and_retry_classifier_work`（1 RTT `UNION ALL` 合并 SQL 与可重试连接错误分类）。
+- 运行期核验：
+  - Unix Socket 权限实测 `0o600`（仅当前本机用户可连）；
+  - 首次调用自动懒启 `mem_012 daemon`，`SIGTERM` 退出后自动清理 socket 文件并优雅关闭连接池；
+  - `MEM012_NO_DAEMON=1` 强制直连回退验证通过；
+  - `search_combined_cached_recall` 在真实库执行零报错、零回退。
+
+### 2. 同窗口交错 A/B 实测对比（`claude` profile，`target/release/mem_012`，5 轮交替）
+
+| 场景 | Phase 0 基线 | Phase 3 直连 CLI（同窗口实测） | **Phase 4 本地 Daemon（同窗口实测）** | 对比 Phase 0 | 对比 Phase 3 |
+|---|---:|---:|---:|---:|---:|
+| **C1** 窄过滤无 Rerank | 6,112 ms | min `773.9 ms` / med `812.2 ms`（含 `3,096 ms` 抖动） | **min `267.1 ms` / med `278.9 ms`** (`[278.9, 280.4, 277.4, 267.1, 281.4]`) | **21.9x** | **2.9x** |
+| **A** 典型全字段含 Rerank | 9,716 ~ 12,032 ms | min `1,325.6 ms` / med `1,929.4 ms` | **min `687.2 ms` / med `1,031.3 ms`** | **14.1x ~ 17.5x** | **1.9x** |
+| **E** 非法空 `query` 参数 | 先跨洋建连 | `11.2 ~ 13.4 ms` | **`~11 ms`**（建连/UDS 前秒拒） | **本地秒拒** | 持平 |
+
+### 3. 全链路阶段演进总览（Phase 0 → Phase 4）
+
+| 维度 | Phase 0 基线 | Phase 4 达成（纯本地 CLI，100% 强一致） | 改善倍数 |
+|---|---:|---:|---:|
+| 跨洋 DB 往返 RTT（热查） | ~11+ RTT（含 4 步配置全表扫 + 5 步 HNSW + 独立回查） | **1 RTT**（`UNION ALL` 单批查询 + 0 建连 + 0 close） | **~11x RTT 缩减** |
+| 16 MB Tokenizer 冷解析 | 每次 `728 ~ 820 ms` | **0 ms**（短文与裁剪长文全命中免分词快打包 + 常驻缓存） | **彻底归零** |
+| 5,000 条大表字面检索 SQL | `Seq Scan` `774.75 ms` | `Bitmap Index Scan (all_text GIN)` **`25.47 ms`** | **30.4x** |
+| 无 Rerank 热查端到端 | `6,112 ~ 9,776 ms` | **`267 ~ 281 ms`**（触及物理单次跨洋光速 RTT 下限） | **22x ~ 36x** |
+| 含 Rerank 热查端到端 | `9,716 ~ 12,032 ms` | **`687 ~ 1,031 ms`** | **14x ~ 18x** |
+
+> 物理下限说明：在“纯本地 CLI 跨洋直连远端 PG + 100% 实时强一致（不缓存结果）”边界下，`267 ms` 已触及单次跨洋光速 RTT（实测 `~247–270 ms`）的物理极限；未来若进一步升级同机房 `mem012 server` 接口或开启本机短 TTL 结果缓存，可在现有架构上直接叠加突破 **100x–1,000x+**。
+
 
 
