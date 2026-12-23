@@ -74,7 +74,7 @@ jobs:
             platform: macos
             architecture: x64
             extension: ""
-          - runner: macos-15
+          - runner: macos-26
             platform: macos
             architecture: arm64
             extension: ""
